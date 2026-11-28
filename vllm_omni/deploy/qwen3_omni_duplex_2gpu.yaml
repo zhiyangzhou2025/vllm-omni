@@ -1,0 +1,103 @@
+# Profile: bf16, two 80 GB GPUs, 8 sessions, max_model_len 16384 / 32768 / 8192.
+# The Thinker takes the first GPU alone (devices "0"); the Talker and Code2Wav
+# share the second (devices "1"). Device indices are relative to the GPUs the
+# process can see, so expose exactly two.
+#
+# Checked on two H100 80GB (startup logs, CUDA Graph on stages 0 and 1): the KV
+# pools hold 141,968 (stage 0) and 615,840 (stage 1) tokens, i.e. 8.67x and
+# 18.79x of a full-length session; about 75 GiB is in use on the Thinker's GPU and
+# 24 GiB on the other under load. With staggered arrival (0.125 s) and a 25.9 s
+# clip, 8 sessions ran 4 turns each without errors; first-audio medians over
+# three runs were 0.57-0.90 s. Start it on idle GPUs: another process's memory
+# on either device skews the startup profiling and can fail the launch.
+#
+# Three-stage Qwen3-Omni-Duplex: Thinker (stage 0) -> Talker (stage 1) ->
+# Code2Wav (stage 2). The pipeline key forces this topology; these are not
+# distributed --stage-id workers. Stage ids are zero-based and contiguous, which
+# is what the orchestrator indexes its stage pools by.
+#
+# Top-level keys outside DeployConfig are dropped, so enforce_eager and
+# async_scheduling are set per stage. async_chunk selects the streamed
+# Talker -> Code2Wav edge: one frame cached per decode step, so the prefill's
+# all-zero rows never reach Code2Wav. The Talker's additional_config turns on
+# frame sync: the code predictor runs on the codec just sampled and the next
+# step decodes from it, so a turn is one autoregressive decode. Without it the
+# Talker lags one frame per window.
+#
+# Capacity: duplex_session.max_sessions admits sessions at the frontend, and each
+# stage's max_num_seqs holds one streaming request per session, so the two are
+# set equal. These profiles set the Talker's max_model_len to twice the
+# Thinker's. gpu_memory_utilization is a fraction of the whole
+# device; stages sharing a GPU start in order and later ones are capped to what
+# is left.
+#
+# CUDA Graph: stages 0 and 1 run with it (capture costs 0.05-0.13 GiB per
+# stage). Stage 2 stays eager in every profile: with Code2Wav graphs the
+# single-GPU bf16 profile failed to start, its warmup running out of memory with
+# 5.32 GiB left for the stage, so the profiles keep the same setting.
+pipeline: qwen3_omni_duplex
+session_mode: duplex
+trust_remote_code: true
+enable_prefix_caching: false
+async_chunk: true
+
+duplex_session:
+  max_sessions: 8
+
+connectors:
+  connector_of_shared_memory:
+    name: SharedMemoryConnector
+
+stages:
+  - stage_id: 0
+    async_scheduling: false
+    enforce_eager: false
+    max_model_len: 16384
+    max_num_seqs: 8
+    gpu_memory_utilization: 0.94
+    moe_backend: triton
+    devices: "0"
+    default_sampling_params:
+      temperature: 0.0
+      # max_tokens is the per-window token budget and comes from the plugin.
+
+  - stage_id: 1
+    async_scheduling: false
+    enforce_eager: false
+    max_model_len: 32768
+    max_num_batched_tokens: 32768
+    max_num_seqs: 8
+    gpu_memory_utilization: 0.25
+    moe_backend: triton
+    devices: "1"
+    output_connectors:
+      to_stage_2: connector_of_shared_memory
+    additional_config:
+      qwen3_omni_duplex_frame_sync: true
+    # The code predictor samples the 15 residual groups inside the model, where
+    # vLLM's sampler seeding never reaches. Greedy there too.
+    subtalker_sampling_params:
+      do_sample: false
+    default_sampling_params:
+      temperature: 0.0
+      # max_tokens is the per-window frame budget and comes from the pipeline.
+
+  - stage_id: 2
+    async_scheduling: false
+    enforce_eager: true
+    enable_chunked_prefill: false
+    # 65536 does not start: the runner's pinned inputs_embeds buffer dies with
+    # cudaErrorInvalidValue (vllm/v1/utils.py), so the window is 8192.
+    max_num_batched_tokens: 8192
+    max_model_len: 8192
+    max_num_seqs: 8
+    gpu_memory_utilization: 0.08
+    devices: "1"
+    input_connectors:
+      from_stage_1: connector_of_shared_memory
+    default_sampling_params:
+      temperature: 0.0
+      top_p: 1.0
+      top_k: -1
+      max_tokens: 65536
+      repetition_penalty: 1.1

@@ -1,23 +1,38 @@
-# Three-stage Qwen3-Omni-Duplex: Thinker -> Talker -> Code2Wav.
-# The pipeline key forces this topology; these are not distributed --stage-id
-# workers. Stage ids are zero-based and contiguous, which is what the
-# orchestrator indexes its stage pools by.
+# Profile: bf16, one 80 GB GPU, 4 sessions, max_model_len 8192 / 16384 / 8192.
+# The utilizations sum to 0.985, which leaves about 1.75 GiB free.
+#
+# Checked on an H100 80GB (startup logs, CUDA Graph on stages 0 and 1): the KV
+# pools hold 29,616 (stage 0) and 52,000 (stage 1) tokens, i.e. 3.62x and 3.17x
+# of a full-length session, so four sessions all at max_model_len do not fit at
+# once. With staggered arrival (0.125 s) and a 25.9 s clip, 4 sessions ran 4
+# turns each without errors; first-audio medians over three runs were 0.54-0.94 s.
+# For more sessions or more context, use qwen3_omni_duplex_fp8.yaml or
+# qwen3_omni_duplex_2gpu.yaml.
+#
+# Three-stage Qwen3-Omni-Duplex: Thinker (stage 0) -> Talker (stage 1) ->
+# Code2Wav (stage 2). The pipeline key forces this topology; these are not
+# distributed --stage-id workers. Stage ids are zero-based and contiguous, which
+# is what the orchestrator indexes its stage pools by.
 #
 # Top-level keys outside DeployConfig are dropped, so enforce_eager and
 # async_scheduling are set per stage. async_chunk selects the streamed
 # Talker -> Code2Wav edge: one frame cached per decode step, so the prefill's
-# all-zero rows never reach Code2Wav.
+# all-zero rows never reach Code2Wav. The Talker's additional_config turns on
+# frame sync: the code predictor runs on the codec just sampled and the next
+# step decodes from it, so a turn is one autoregressive decode. Without it the
+# Talker lags one frame per window.
 #
-# The Talker's additional_config turns on frame sync: the code predictor runs
-# on the codec just sampled and the next step decodes from it, so a turn is one
-# autoregressive decode. Without it the Talker lags one frame per window.
+# Capacity: duplex_session.max_sessions admits sessions at the frontend, and each
+# stage's max_num_seqs holds one streaming request per session, so the two are
+# set equal. These profiles set the Talker's max_model_len to twice the
+# Thinker's. gpu_memory_utilization is a fraction of the whole
+# device; stages sharing a GPU start in order and later ones are capped to what
+# is left.
 #
-# Single 80 GB GPU, four sessions: max_sessions admits them and each stage's
-# max_num_seqs holds one streaming request per session. The utilizations sum to
-# 0.985; startup was checked on an H100 80GB, which leaves about 1.75 GiB free.
-# The KV pools there hold 31,664 (stage 0) and 60,192 (stage 1) tokens, i.e. 3.87x
-# and 3.67x of a full-length session, so four sessions all at max_model_len do not
-# fit at once. For more context per session, use qwen3_omni_duplex_fp8.yaml.
+# CUDA Graph: stages 0 and 1 run with it (capture costs 0.05-0.13 GiB per
+# stage). Stage 2 stays eager in every profile: with Code2Wav graphs the
+# single-GPU bf16 profile failed to start, its warmup running out of memory with
+# 5.32 GiB left for the stage, so the profiles keep the same setting.
 pipeline: qwen3_omni_duplex
 session_mode: duplex
 trust_remote_code: true
@@ -34,7 +49,7 @@ connectors:
 stages:
   - stage_id: 0
     async_scheduling: false
-    enforce_eager: true
+    enforce_eager: false
     max_model_len: 8192
     max_num_seqs: 4
     gpu_memory_utilization: 0.81
@@ -46,7 +61,7 @@ stages:
 
   - stage_id: 1
     async_scheduling: false
-    enforce_eager: true
+    enforce_eager: false
     max_model_len: 16384
     max_num_batched_tokens: 16384
     max_num_seqs: 4
