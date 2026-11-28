@@ -1,4 +1,8 @@
-# Opt-in CUDA Model Runner V2 profile for Qwen3-Omni duplex.
+# Profile: Qwen3-Omni duplex on CUDA Model Runner V2, layered over the
+# turn-mode MRv2 profile (qwen3_omni_moe_mrv2.yaml). Only the session mode and
+# stage 0's multimodal limits are set here; everything else comes from
+# base_config.
+#
 # Qwen duplex commits each utterance as a fresh request, so Thinker, Talker,
 # and Code2Wav use the same native MRv2 data plane as turn mode. Non-CUDA
 # platforms stay on V1 through the base profile.
@@ -8,6 +12,8 @@ session_mode: duplex
 
 stages:
   - stage_id: 0
+    # Wider than the turn-mode base profile: up to 4 audio clips and 8 images
+    # per prompt.
     limit_mm_per_prompt:
       audio: 4
       image: 8

@@ -27,7 +27,7 @@ def _resolve(deploy_name: str):
 
 
 def test_thinker_deploy_resolves_one_stage() -> None:
-    pipeline, deploy, stages = _resolve("qwen3_omni_duplex_stage0.yaml")
+    pipeline, deploy, stages = _resolve("qwen3_omni_duplex_thinker.yaml")
 
     assert pipeline.model_type == "qwen3_omni_duplex_thinker"
     assert deploy.pipeline == "qwen3_omni_duplex_thinker"
@@ -43,7 +43,7 @@ def test_thinker_deploy_resolves_one_stage() -> None:
 
 
 def test_talker_code2wav_deploy_resolves_the_pair() -> None:
-    pipeline, deploy, stages = _resolve("qwen3_omni_duplex_stage12.yaml")
+    pipeline, deploy, stages = _resolve("qwen3_omni_duplex_talker_code2wav.yaml")
 
     assert pipeline.model_type == "qwen3_omni_duplex_talker_code2wav"
     assert deploy.pipeline == "qwen3_omni_duplex_talker_code2wav"

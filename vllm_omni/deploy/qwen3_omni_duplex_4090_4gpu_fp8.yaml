@@ -1,9 +1,36 @@
-# 4-GPU fp8 topology: container sees host GPUs 0-3 (4090).
-# Thinker (online fp8, TP4) on GPUs 0-3; Talker (bf16) shares GPU 1, Code2Wav (bf16) shares GPU 2.
+# Profile: online-fp8 Thinker (TP4) over GPUs 0-3 of one 4x4090 box, bf16 Talker
+# and Code2Wav, 4 sessions, max_model_len 8192 / 16384 / 8192. Only stage 0 is
+# quantized (quantization: fp8); the Thinker takes 0.42 of each of its four
+# GPUs. The Talker shares GPU 1 (util 0.36) and Code2Wav shares GPU 2
+# (util 0.08).
+#
+# Three-stage Qwen3-Omni-Duplex: Thinker (stage 0) -> Talker (stage 1) ->
+# Code2Wav (stage 2). The pipeline key forces this topology; these are not
+# distributed --stage-id workers. Stage ids are zero-based and contiguous, which
+# is what the orchestrator indexes its stage pools by.
+#
+# Top-level keys outside DeployConfig are dropped, so enforce_eager and
+# async_scheduling are set per stage. async_chunk selects the streamed
+# Talker -> Code2Wav edge: one frame cached per decode step, so the prefill's
+# all-zero rows never reach Code2Wav. The Talker's additional_config turns on
+# frame sync: the code predictor runs on the codec just sampled and the next
+# step decodes from it, so a turn is one autoregressive decode. Without it the
+# Talker lags one frame per window.
+#
+# Capacity: duplex_session.max_sessions admits sessions at the frontend, and each
+# stage's max_num_seqs holds one streaming request per session, so the two are
+# set equal. These profiles set the Talker's max_model_len to twice the
+# Thinker's. gpu_memory_utilization is a fraction of the whole device; stages
+# sharing a GPU start in order and later ones are capped to what is left.
+#
+# CUDA Graph: stages 0 and 1 run with it. Stage 2 stays eager in every profile:
+# with Code2Wav graphs the single-GPU bf16 profile failed to start, its warmup
+# running out of memory with 5.32 GiB left for the stage, so the profiles keep
+# the same setting.
+dtype: bfloat16
 pipeline: qwen3_omni_duplex
 session_mode: duplex
 trust_remote_code: true
-dtype: bfloat16
 enable_prefix_caching: false
 async_chunk: true
 
@@ -27,7 +54,7 @@ stages:
     moe_backend: triton
     default_sampling_params:
       temperature: 0.0
-      max_tokens: 1
+      # max_tokens is the per-window token budget and comes from the plugin.
 
   - stage_id: 1
     devices: "1"
@@ -43,16 +70,19 @@ stages:
       to_stage_2: connector_of_shared_memory
     additional_config:
       qwen3_omni_duplex_frame_sync: true
+    # The code predictor samples the 15 residual groups inside the model, where
+    # vLLM's sampler seeding never reaches. Greedy there too.
     subtalker_sampling_params:
       do_sample: false
     default_sampling_params:
       temperature: 0.0
+      # max_tokens is the per-window frame budget and comes from the pipeline.
 
   - stage_id: 2
     devices: "2"
     tensor_parallel_size: 1
     async_scheduling: false
-    enforce_eager: false
+    enforce_eager: true
     enable_chunked_prefill: false
     max_model_len: 8192
     max_num_batched_tokens: 8192

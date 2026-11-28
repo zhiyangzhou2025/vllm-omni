@@ -16,7 +16,7 @@ model and every event lands in the drain bucket instead.
 Start the server first, then run this against it::
 
     vllm serve <v3-checkpoint> --omni \
-        --deploy-config vllm_omni/deploy/qwen3_omni_duplex_stage0.yaml \
+        --deploy-config vllm_omni/deploy/qwen3_omni_duplex_thinker.yaml \
         --trust-remote-code --served-model-name qwen3-omni-duplex \
         --host 127.0.0.1 --port 8091
 

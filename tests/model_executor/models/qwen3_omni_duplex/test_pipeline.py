@@ -15,8 +15,8 @@ from vllm_omni.model_executor.models.qwen3_omni_duplex.pipeline import (
 
 CODEC_EOS_TOKEN_ID = 2150
 PIPELINES = {
-    "qwen3_omni_duplex_stage0.yaml": QWEN3_OMNI_DUPLEX_THINKER_PIPELINE,
-    "qwen3_omni_duplex_stage12.yaml": QWEN3_OMNI_DUPLEX_TALKER_CODE2WAV_PIPELINE,
+    "qwen3_omni_duplex_thinker.yaml": QWEN3_OMNI_DUPLEX_THINKER_PIPELINE,
+    "qwen3_omni_duplex_talker_code2wav.yaml": QWEN3_OMNI_DUPLEX_TALKER_CODE2WAV_PIPELINE,
     "qwen3_omni_duplex.yaml": QWEN3_OMNI_DUPLEX_PIPELINE,
 }
 DEPLOY_DIR = Path(__file__).parents[4] / "vllm_omni" / "deploy"
