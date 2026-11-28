@@ -11,11 +11,21 @@
 # The Talker's additional_config turns on frame sync: the code predictor runs
 # on the codec just sampled and the next step decodes from it, so a turn is one
 # autoregressive decode. Without it the Talker lags one frame per window.
+#
+# Single 80 GB GPU, four sessions: max_sessions admits them and each stage's
+# max_num_seqs holds one streaming request per session. The utilizations sum to
+# 0.985; startup was checked on an H100 80GB, which leaves about 1.75 GiB free.
+# The KV pools there hold 31,664 (stage 0) and 60,192 (stage 1) tokens, i.e. 3.87x
+# and 3.67x of a full-length session, so four sessions all at max_model_len do not
+# fit at once. For more context per session, use qwen3_omni_duplex_fp8.yaml.
 pipeline: qwen3_omni_duplex
 session_mode: duplex
 trust_remote_code: true
 enable_prefix_caching: false
 async_chunk: true
+
+duplex_session:
+  max_sessions: 4
 
 connectors:
   connector_of_shared_memory:
@@ -25,9 +35,9 @@ stages:
   - stage_id: 0
     async_scheduling: false
     enforce_eager: true
-    max_model_len: 2048
-    max_num_seqs: 1
-    gpu_memory_utilization: 0.775
+    max_model_len: 8192
+    max_num_seqs: 4
+    gpu_memory_utilization: 0.81
     moe_backend: triton
     devices: "0"
     default_sampling_params:
@@ -37,10 +47,10 @@ stages:
   - stage_id: 1
     async_scheduling: false
     enforce_eager: true
-    max_model_len: 2048
-    max_num_batched_tokens: 2048
-    max_num_seqs: 1
-    gpu_memory_utilization: 0.09
+    max_model_len: 16384
+    max_num_batched_tokens: 16384
+    max_num_seqs: 4
+    gpu_memory_utilization: 0.105
     moe_backend: triton
     devices: "0"
     output_connectors:
@@ -63,8 +73,8 @@ stages:
     # cudaErrorInvalidValue (vllm/v1/utils.py), so the window is 8192.
     max_num_batched_tokens: 8192
     max_model_len: 8192
-    max_num_seqs: 1
-    gpu_memory_utilization: 0.08
+    max_num_seqs: 4
+    gpu_memory_utilization: 0.07
     devices: "0"
     input_connectors:
       from_stage_1: connector_of_shared_memory

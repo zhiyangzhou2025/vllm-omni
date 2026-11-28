@@ -1,0 +1,74 @@
+# Three-stage Qwen3-Omni-Duplex with an online-fp8 Thinker on one 80 GB GPU.
+# Same topology and window protocol as qwen3_omni_duplex.yaml; only the Thinker
+# weights are quantized (Talker and Code2Wav stay bf16), which frees enough
+# memory for eight sessions at twice the context length.
+#
+# Startup was checked on an H100 80GB: the KV pools hold 144,976 (stage 0) and
+# 296,032 (stage 1) tokens, i.e. 8.85x and 9.03x of a full-length session, and
+# about 67 GiB is in use afterwards. Stage 1's max_num_batched_tokens follows its
+# max_model_len, which doubles its peak activation (0.65 -> 1.3 GiB).
+pipeline: qwen3_omni_duplex
+session_mode: duplex
+trust_remote_code: true
+enable_prefix_caching: false
+async_chunk: true
+
+duplex_session:
+  max_sessions: 8
+
+connectors:
+  connector_of_shared_memory:
+    name: SharedMemoryConnector
+
+stages:
+  - stage_id: 0
+    quantization: fp8
+    async_scheduling: false
+    enforce_eager: true
+    max_model_len: 16384
+    max_num_seqs: 8
+    gpu_memory_utilization: 0.59
+    moe_backend: triton
+    devices: "0"
+    default_sampling_params:
+      temperature: 0.0
+      # max_tokens is the per-window token budget and comes from the plugin.
+
+  - stage_id: 1
+    async_scheduling: false
+    enforce_eager: true
+    max_model_len: 32768
+    max_num_batched_tokens: 32768
+    max_num_seqs: 8
+    gpu_memory_utilization: 0.17
+    moe_backend: triton
+    devices: "0"
+    output_connectors:
+      to_stage_2: connector_of_shared_memory
+    additional_config:
+      qwen3_omni_duplex_frame_sync: true
+    subtalker_sampling_params:
+      do_sample: false
+    default_sampling_params:
+      temperature: 0.0
+      # max_tokens is the per-window frame budget and comes from the pipeline.
+
+  - stage_id: 2
+    async_scheduling: false
+    enforce_eager: true
+    enable_chunked_prefill: false
+    # 65536 does not start: the runner's pinned inputs_embeds buffer dies with
+    # cudaErrorInvalidValue (vllm/v1/utils.py), so the window is 8192.
+    max_num_batched_tokens: 8192
+    max_model_len: 8192
+    max_num_seqs: 8
+    gpu_memory_utilization: 0.08
+    devices: "0"
+    input_connectors:
+      from_stage_1: connector_of_shared_memory
+    default_sampling_params:
+      temperature: 0.0
+      top_p: 1.0
+      top_k: -1
+      max_tokens: 65536
+      repetition_penalty: 1.1
