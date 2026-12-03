@@ -5,6 +5,7 @@
 from collections.abc import Iterator
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.talker_row import BOOTSTRAP_ROWS
@@ -24,6 +25,9 @@ CODEC_PAD_ID = 2148
 CODEC_BOS_ID = 2149
 TTS_PAD_TOKEN_ID = 151671
 SPEAKER_ID = 3000
+# ``talker_config.speaker_id`` as the deployed merged checkpoint declares it.
+VOICE_ROWS = {"chelsie": 2301, "ethan": 2302, "aiden": 2303}
+DEFAULT_VOICE = "ethan"
 # Sentinel values the fake projections carry through unchanged, so every
 # returned row says which thinker row and which channel it came from.
 TTS_PAD = 10000.0
@@ -89,6 +93,8 @@ class _Talker(Qwen3OmniDuplexForConditionalGeneration):
             text_config=SimpleNamespace(hidden_size=TALKER_HIDDEN),
         )
         self.config = SimpleNamespace(talker_config=self.talker_config, tts_pad_token_id=TTS_PAD_TOKEN_ID)
+        self.tts_text_spk_token_ids = dict(VOICE_ROWS)
+        self.default_tts_text_spk_type = DEFAULT_VOICE
 
 
 def _tts_row(value: float) -> torch.Tensor:
@@ -187,3 +193,58 @@ def test_a_window_the_thinker_will_follow_does_not_end_the_turn_text() -> None:
     # end the turn's text on whichever window prefilled it. The decode path
     # emits it instead, once the queue runs dry.
     assert not bool((trailing == TTS_EOS).any())
+
+
+def _turn_start(stage: _Talker, speaker: object = None) -> torch.Tensor:
+    """One turn-start payload, driven through the parent's prefill."""
+    all_ids = [*PROMPT, *SPOKEN]
+    # The payload drops the Thinker's terminal stop row, as in ``_prefill``.
+    embed, hidden = _thinker_rows(len(all_ids) - 1)
+    payload: dict[str, object] = {
+        "hidden_states": {"output": hidden},
+        "embed": {
+            "prefill": embed,
+            "tts_bos": _tts_row(TTS_BOS),
+            "tts_eos": _tts_row(TTS_EOS),
+            "tts_pad": _tts_row(TTS_PAD),
+        },
+        "ids": {
+            "all": torch.tensor(all_ids, dtype=torch.long),
+            "prompt": torch.tensor([PROMPT], dtype=torch.long),
+        },
+        "meta": {},
+    }
+    if speaker is not None:
+        payload["speaker"] = speaker
+    span = len(PROMPT) + BOOTSTRAP_ROWS
+    _, embeds, _ = stage.talker_preprocess_prefill(
+        torch.zeros(span, dtype=torch.long), torch.zeros(span, TALKER_HIDDEN), payload
+    )
+    return embeds
+
+
+def test_the_turn_start_payload_names_the_voice_to_the_speaker_row() -> None:
+    stage = _Talker()
+    seen: list[str] = []
+
+    def spy(voice_type: str) -> int:
+        seen.append(voice_type)
+        return VOICE_ROWS[voice_type]
+
+    stage._get_text_spk_token_id = spy
+    _turn_start(stage, " Aiden ")
+    _turn_start(stage)
+
+    # The session's spelling is normalized, and a turn that names no voice opens
+    # on the checkpoint's default.
+    assert seen == ["aiden", DEFAULT_VOICE]
+
+
+def test_a_voice_the_checkpoint_does_not_declare_is_refused() -> None:
+    stage = _Talker()
+
+    assert stage._get_text_spk_token_id("aiden") == VOICE_ROWS["aiden"]
+    # The parent answers an unregistered name with the default voice, which would
+    # serve a client that asked for one speaker with another one's.
+    with pytest.raises(ValueError, match="Unknown Qwen3-Omni-Duplex voice 'alloy'"):
+        stage._get_text_spk_token_id("alloy")

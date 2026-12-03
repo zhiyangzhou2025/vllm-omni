@@ -319,6 +319,21 @@ class Qwen3OmniDuplexForConditionalGeneration(Qwen3OmniMoeForConditionalGenerati
         trailing = text_queue[1:] if int(text_queue.shape[0]) > 1 else None
         return talker_ids, talker_embeds, trailing
 
+    def _get_text_spk_token_id(self, voice_type: str) -> int:
+        """Resolve a turn's voice to its codec_embedding row, or refuse it.
+
+        The parent answers a name the checkpoint does not declare with the
+        default voice, which would serve a client that chose a speaker with
+        somebody else's, and nothing later in the turn would say so.
+        """
+
+        if voice_type not in self.tts_text_spk_token_ids:
+            raise ValueError(
+                f"Unknown Qwen3-Omni-Duplex voice {voice_type!r}; "
+                f"expected one of {tuple(sorted(self.tts_text_spk_token_ids))}"
+            )
+        return self.tts_text_spk_token_ids[voice_type]
+
     def _duplex_text_queue(self, generated_ids: torch.Tensor, generated_embed: torch.Tensor) -> torch.Tensor:
         """Project the Thinker's spoken rows, in order, into Talker text space."""
 
