@@ -395,7 +395,7 @@ async def test_runtime_config_refuses_a_voice_the_checkpoint_does_not_declare(
 
 
 @pytest.mark.asyncio
-async def test_clone_needs_a_voice_reference_this_stage_cannot_carry(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_clone_needs_a_voice_reference_in_the_system_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
     plugin = Qwen3OmniDuplexPlugin(lambda *_args: None)
     monkeypatch.setattr(plugin, "_encode_system_prefix", lambda model_config, instructions: (1, 2, 3))
 
@@ -403,9 +403,38 @@ async def test_clone_needs_a_voice_reference_this_stage_cannot_carry(monkeypatch
         await plugin.prepare_runtime_config(DuplexSessionConfig(voice="clone"), model_config=_model_config())
 
     assert rejected.value.code == "invalid_speaker"
-    # ``clone`` is row 2300, which only a Voice Reference in the system prompt
-    # fills; the serving side has no way to carry one.
-    assert "Voice Reference" in str(rejected.value)
+    # ``clone`` is row 2300, which only a Voice Reference fills. The gate is the
+    # system prompt having no audio, not the name: the reference refuses a clone
+    # sample the same way, and selects the row once the audio is there.
+    assert str(rejected.value) == (
+        "Qwen3-Omni-Duplex voice 'clone' requires a Voice Reference audio in the system prompt, "
+        "but the system prompt has none"
+    )
+
+
+def test_clone_resolves_once_the_system_prompt_carries_a_reference() -> None:
+    plugin = Qwen3OmniDuplexPlugin(lambda *_args: None)
+    plugin._load_supported_speakers(_model_config({**_SPEAKER_ROWS, "clone": 2300}))
+
+    # With the reference audio present, the name maps to the reserved row, so
+    # the clone gate is the audio count and not the name.
+    assert plugin._resolve_voice("Clone", system_audio_count=1) == "clone"
+    # The merged checkpoint registers no clone row, and the Talker would fall
+    # back to its default voice rather than speak the reference.
+    undeclared = Qwen3OmniDuplexPlugin(lambda *_args: None)
+    undeclared._load_supported_speakers(_model_config())
+    with pytest.raises(DuplexRuntimeConfigError) as rejected:
+        undeclared._resolve_voice("clone", system_audio_count=1)
+    assert "register the row in talker_config.speaker_id" in str(rejected.value)
+
+
+def test_an_audio_tag_in_the_instructions_is_text_not_audio() -> None:
+    plugin = Qwen3OmniDuplexPlugin(lambda *_args: None)
+
+    # The stage encodes the instructions as tokens, so a tag would reach the
+    # model as characters; only a channel that carries audio embeddings fills
+    # the clone row.
+    assert plugin._system_audio_count(DuplexSessionConfig(instructions="<audio> speak like this")) == 0
 
 
 @pytest.mark.asyncio
