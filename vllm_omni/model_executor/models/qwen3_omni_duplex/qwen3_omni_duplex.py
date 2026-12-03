@@ -36,7 +36,10 @@ from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.talker_row import 
     audio_row_mask,
     frame_budget,
 )
-from vllm_omni.model_executor.models.qwen3_omni_duplex.tokens import DUPLEX_TOKEN_IDS
+from vllm_omni.model_executor.models.qwen3_omni_duplex.tokens import (
+    CLONE_SPEAKER_ID,
+    DUPLEX_TOKEN_IDS,
+)
 
 # Stands in for every text token when asking a window what its phase allows.
 # Any id outside the protocol set works; the window never reads its value.
@@ -549,6 +552,7 @@ class Qwen3OmniDuplexForConditionalGeneration(Qwen3OmniMoeForConditionalGenerati
         if not isinstance(logits, torch.Tensor) or logits.ndim != 2:
             return
         if self.model_stage == "talker":
+            self._mask_reserved_codec_ids(logits, rows)
             self._mask_premature_codec_eos(logits, rows)
             return
         if self.model_stage != "thinker":
@@ -563,6 +567,33 @@ class Qwen3OmniDuplexForConditionalGeneration(Qwen3OmniMoeForConditionalGenerati
             if window.closed:
                 continue
             _mask_illegal_logits(logits[row_idx], window)
+
+    def _mask_reserved_codec_ids(self, logits: torch.Tensor, rows: object) -> None:
+        """Keep every voice row out of the codec draw.
+
+        ``talker.model.codec_embedding`` gives each built-in voice a row, and
+        row ``CLONE_SPEAKER_ID`` is the zero row a cloned voice is written to.
+        Those rows are speaker input the Talker conditions on, never a frame it
+        may draw, so they are masked on every window rather than paced by it.
+        A checkpoint that declares a row this codec head does not have leaves
+        nothing to mask.
+        """
+
+        vocabulary = int(logits.shape[1])
+        declared = getattr(self.talker_config, "speaker_id", None)
+        reserved = {CLONE_SPEAKER_ID}
+        if isinstance(declared, Mapping):
+            reserved.update(
+                value for value in declared.values() if isinstance(value, int) and not isinstance(value, bool)
+            )
+        reserved_ids = sorted(value for value in reserved if 0 <= value < vocabulary)
+        if not reserved_ids:
+            return
+        for row in rows:
+            row_idx = getattr(row, "row_idx", -1)
+            if row_idx < 0 or row_idx >= logits.shape[0]:
+                continue
+            logits[row_idx, reserved_ids] = float("-inf")
 
     def _mask_premature_codec_eos(self, logits: torch.Tensor, rows: object) -> None:
         """Deny ``codec_eos`` to every window that is not the turn's last.

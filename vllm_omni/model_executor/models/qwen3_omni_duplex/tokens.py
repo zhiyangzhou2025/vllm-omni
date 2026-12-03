@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Checkpoint-backed Qwen3-Omni-Duplex protocol tokens."""
+"""Checkpoint-backed Qwen3-Omni-Duplex protocol tokens and speaker rows."""
 
 from dataclasses import dataclass
 
@@ -35,3 +35,9 @@ class DuplexTokenIDs:
 
 DUPLEX_TOKENS = DuplexTokenIDs()
 DUPLEX_TOKEN_IDS = frozenset(getattr(DUPLEX_TOKENS, name) for name in DUPLEX_TOKENS.__dataclass_fields__)
+# ``talker.model.codec_embedding`` row a cloned voice is written to. The training
+# side keeps it exactly zero and leaves the four rows above it to the official
+# built-in voices, so it is a protocol constant rather than something a
+# checkpoint has to declare: a merged export that never trained a clone still
+# leaves this row out of every draw.
+CLONE_SPEAKER_ID = 2300
