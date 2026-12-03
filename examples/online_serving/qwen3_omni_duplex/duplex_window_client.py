@@ -367,6 +367,9 @@ async def run(args: argparse.Namespace) -> int:
         output_audio=AudioFormat("pcm16", OUTPUT_SAMPLE_RATE_HZ),
         auto_response=True,
         instructions=args.instructions,
+        # A name the checkpoint does not declare is refused at session open, so
+        # a typo fails here instead of speaking in the default voice.
+        voice=args.voice,
     )
     events: list[dict] = []
     # When each event reached the client. The only clock the user side and the
@@ -491,6 +494,9 @@ def main() -> int:
         help="output modalities at session open; text alone keeps the Talker and Code2Wav idle",
     )
     parser.add_argument("--instructions", default=None, help="session system prompt; unset uses the server default")
+    parser.add_argument(
+        "--voice", default=None, help="speaker for every turn; unset uses the checkpoint's default voice"
+    )
     parser.add_argument(
         "--update-at", type=int, default=None, help="window index after whose append to send --update-json"
     )
