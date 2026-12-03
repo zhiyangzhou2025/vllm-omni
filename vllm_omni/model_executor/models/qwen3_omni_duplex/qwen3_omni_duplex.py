@@ -38,6 +38,7 @@ from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.talker_row import 
 )
 from vllm_omni.model_executor.models.qwen3_omni_duplex.tokens import (
     CLONE_SPEAKER_ID,
+    CLONE_SPEAKER_NAME,
     DUPLEX_TOKEN_IDS,
 )
 
@@ -325,8 +326,15 @@ class Qwen3OmniDuplexForConditionalGeneration(Qwen3OmniMoeForConditionalGenerati
         The parent answers a name the checkpoint does not declare with the
         default voice, which would serve a client that chose a speaker with
         somebody else's, and nothing later in the turn would say so.
+
+        ``clone`` is a protocol constant, not a checkpoint row: the reference
+        resolves it to ``CLONE_SPEAKER_ID`` whether or not ``speaker_id``
+        declares it, so the turn opens on the frozen row the reference audio is
+        meant to fill.
         """
 
+        if voice_type == CLONE_SPEAKER_NAME:
+            return CLONE_SPEAKER_ID
         if voice_type not in self.tts_text_spk_token_ids:
             raise ValueError(
                 f"Unknown Qwen3-Omni-Duplex voice {voice_type!r}; "

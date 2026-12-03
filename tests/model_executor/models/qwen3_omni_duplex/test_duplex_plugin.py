@@ -395,7 +395,7 @@ async def test_runtime_config_refuses_a_voice_the_checkpoint_does_not_declare(
 
 
 @pytest.mark.asyncio
-async def test_clone_needs_a_voice_reference_this_stage_cannot_carry(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_clone_needs_a_voice_reference_in_the_system_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
     plugin = Qwen3OmniDuplexPlugin(lambda *_args: None)
     monkeypatch.setattr(plugin, "_encode_system_prefix", lambda model_config, instructions: (1, 2, 3))
 
@@ -403,30 +403,30 @@ async def test_clone_needs_a_voice_reference_this_stage_cannot_carry(monkeypatch
         await plugin.prepare_runtime_config(DuplexSessionConfig(voice="clone"), model_config=_model_config())
 
     assert rejected.value.code == "invalid_speaker"
-    # Row 2300 is a frozen zero row, so the name promises the client's own voice
-    # and would speak an unconditioned row instead. The stage encodes the system
-    # prompt as text, so it has nothing to fill the row with.
+    # The name is valid only with a Voice Reference audio behind it, so a session
+    # whose system prompt carries none is refused at open.
     assert str(rejected.value) == (
-        "Qwen3-Omni-Duplex voice 'clone' needs a Voice Reference audio in the system prompt, "
-        "but this stage encodes the system prompt as text and cannot carry one"
+        "Qwen3-Omni-Duplex voice 'clone' requires a Voice Reference audio in the system prompt, "
+        "but the system prompt has none"
     )
 
 
-def test_audio_in_the_system_prompt_does_not_stand_for_a_reference() -> None:
-    # A checkpoint that does register the reserved row still cannot serve it.
-    # The reference's protocol makes the speaker field the declaration and lets
-    # non-clone samples carry unrelated audio, so "the prompt has audio" does
-    # not mean "that audio is the Voice Reference".
+def test_clone_resolves_once_the_system_prompt_carries_audio() -> None:
     plugin = Qwen3OmniDuplexPlugin(lambda *_args: None)
-    plugin._load_supported_speakers(_model_config({**_SPEAKER_ROWS, "clone": 2300}))
-    assert "clone" in plugin._supported_speakers
+    plugin._load_supported_speakers(_model_config())
 
-    with pytest.raises(DuplexRuntimeConfigError) as rejected:
-        plugin._resolve_voice(" Clone ")
+    # The reference resolves ``clone`` to its reserved row as a protocol
+    # constant, so the checkpoint need not declare it in ``speaker_id``.
+    assert plugin._resolve_voice(" Clone ", system_audio_count=1) == "clone"
+    assert "clone" not in plugin._supported_speakers
 
-    assert "cannot carry one" in str(rejected.value)
-    # The declared voices still resolve.
-    assert plugin._resolve_voice("aiden") == "aiden"
+
+def test_an_audio_tag_in_the_instructions_is_text_not_audio() -> None:
+    plugin = Qwen3OmniDuplexPlugin(lambda *_args: None)
+
+    # The stage encodes the instructions as tokens, so a tag reaches the model as
+    # characters; no session it can open carries system audio.
+    assert plugin._system_audio_count(DuplexSessionConfig(instructions="<audio> speak like this")) == 0
 
 
 @pytest.mark.asyncio
@@ -440,6 +440,11 @@ async def test_a_checkpoint_without_a_speaker_table_cannot_take_a_voice(monkeypa
         )
 
     assert rejected.value.code == "invalid_speaker"
+    # The reference asks every name, ``clone`` included, for a non-empty
+    # ``talker_config.speaker_id`` mapping before it resolves one.
+    with pytest.raises(DuplexRuntimeConfigError) as cloned:
+        plugin._resolve_voice("clone", system_audio_count=1)
+    assert "declares no talker_config.speaker_id" in str(cloned.value)
 
 
 def test_a_voice_update_selects_the_voice_the_next_turn_opens_with() -> None:
@@ -458,8 +463,8 @@ def test_a_voice_update_selects_the_voice_the_next_turn_opens_with() -> None:
     with pytest.raises(DuplexRuntimeConfigError) as rejected:
         plugin.runtime_config_for_update(DuplexSessionConfig(voice="alloy"), current)
     assert rejected.value.code == "invalid_speaker"
-    # ``clone`` is refused on the update path too, so a session cannot acquire
-    # the row it could not open with.
+    # ``clone`` goes through the same gate on the update path: with no system
+    # audio to back the name it is refused there too.
     with pytest.raises(DuplexRuntimeConfigError) as cloned:
         plugin.runtime_config_for_update(DuplexSessionConfig(voice="clone"), current)
     assert cloned.value.code == "invalid_speaker"

@@ -13,7 +13,7 @@ from vllm_omni.model_executor.models.qwen3_omni_duplex.qwen3_omni_duplex import 
     Qwen3OmniDuplexForConditionalGeneration,
 )
 from vllm_omni.model_executor.models.qwen3_omni_duplex.stage0 import AUDIO_WINDOW_PROMPT_TOKENS
-from vllm_omni.model_executor.models.qwen3_omni_duplex.tokens import DUPLEX_TOKENS
+from vllm_omni.model_executor.models.qwen3_omni_duplex.tokens import CLONE_SPEAKER_ID, DUPLEX_TOKENS
 
 THINKER_HIDDEN = 4
 TALKER_HIDDEN = 2
@@ -248,3 +248,13 @@ def test_a_voice_the_checkpoint_does_not_declare_is_refused() -> None:
     # serve a client that asked for one speaker with another one's.
     with pytest.raises(ValueError, match="Unknown Qwen3-Omni-Duplex voice 'alloy'"):
         stage._get_text_spk_token_id("alloy")
+
+
+def test_clone_is_the_protocol_row_the_checkpoint_need_not_declare() -> None:
+    stage = _Talker()
+
+    # ``clone`` is a protocol constant resolved ahead of the table, so the turn
+    # opens on the frozen row the reference audio fills even though this
+    # checkpoint declares only the three built-in voices.
+    assert "clone" not in stage.tts_text_spk_token_ids
+    assert stage._get_text_spk_token_id("clone") == CLONE_SPEAKER_ID

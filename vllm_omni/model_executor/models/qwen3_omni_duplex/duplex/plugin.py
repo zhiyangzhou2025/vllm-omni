@@ -446,42 +446,59 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             logger.warning("Qwen3-Omni-Duplex could not read the checkpoint's voice list", exc_info=True)
             self._supported_speakers = set()
 
-    def _resolve_voice(self, requested: object) -> str | None:
+    def _system_audio_count(self, config: DuplexSessionConfig) -> int:
+        """Audio items in the session's system prompt.
+
+        A caller may name ``clone`` only when the system prompt carries audio;
+        the count is what decides case (c) of the voice contract. This stage
+        encodes ``instructions`` as text and nothing else, so every session it
+        can open today counts 0: a literal ``<audio>`` tag is characters, and
+        ``ref_audio`` is not a system-prompt item -- it is refused here. A
+        channel that carries system audio updates this count, and the gate then
+        opens the reserved row without any further change.
+        """
+        del config
+        return 0
+
+    def _resolve_voice(self, requested: object, *, system_audio_count: int) -> str | None:
         """The voice a session speaks with, or ``None`` for the checkpoint's default.
 
-        The Talker conditions a turn on one ``codec_embedding`` row, so a name
-        the checkpoint does not declare has no row to open on. It is refused
-        here rather than left to the Talker, which would draw the default voice
-        instead.
+        Three cases, and nothing else:
 
-        ``clone`` is refused for every session on this stage. Row 2300 is a
-        frozen zero row whose timbre is meant to come from a Voice Reference in
-        the system prefix, and this stage encodes the system prompt as text, so
-        it has no channel that could carry one. Nor may the audio count stand in
-        for the declaration: the reference's protocol makes the speaker field the
-        declaration and explicitly allows non-clone samples to carry unrelated
-        system audio, so "the prompt has audio" does not mean "that audio is the
-        reference". Its serving API switching to clone on any ``AudioInput`` is a
-        fallback for an API that has no per-session voice at all, not a reading
-        of someone else's audio. Accepting the name here would speak the
-        unconditioned row under a promise of the client's own voice.
+        * no name -- ``None``, so every turn opens on the checkpoint's default;
+        * a name other than ``clone`` -- resolved against
+          ``talker_config.speaker_id``, and refused rather than left to the
+          Talker, which would draw the default voice instead;
+        * ``clone`` -- row 2300, the frozen zero row whose timbre comes from a
+          Voice Reference, taken only when the system prompt carries audio and
+          refused when it carries none.
+
+        The reference's ``resolve_speaker_id`` treats ``clone`` as a protocol
+        constant resolved before the config registers it, so the row is read
+        from the protocol and not from ``talker_config``; a disagreement, if the
+        config ever declares one with another value, is a mismatch the caller
+        can see in the served row.
         """
         if not isinstance(requested, str) or not requested.strip():
             return None
         name = requested.lower().strip()
         supported = self._supported_speakers or set()
-        if name == CLONE_SPEAKER_NAME:
-            raise DuplexRuntimeConfigError(
-                f"Qwen3-Omni-Duplex voice {CLONE_SPEAKER_NAME!r} needs a Voice Reference audio in the "
-                "system prompt, but this stage encodes the system prompt as text and cannot carry one",
-                code="invalid_speaker",
-            )
         if not supported:
+            # The reference requires a non-empty ``talker_config.speaker_id``
+            # mapping before it resolves any name, ``clone`` included.
             raise DuplexRuntimeConfigError(
                 f"Cannot select voice {requested!r}: the stage-0 model config declares no "
                 "talker_config.speaker_id",
                 code="invalid_speaker",
             )
+        if name == CLONE_SPEAKER_NAME:
+            if system_audio_count < 1:
+                raise DuplexRuntimeConfigError(
+                    f"Qwen3-Omni-Duplex voice {CLONE_SPEAKER_NAME!r} requires a Voice Reference audio "
+                    "in the system prompt, but the system prompt has none",
+                    code="invalid_speaker",
+                )
+            return CLONE_SPEAKER_NAME
         try:
             return validate_requested_speaker(name, supported)
         except ValueError as exc:
@@ -494,7 +511,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         if config.ref_audio:
             raise DuplexRuntimeConfigError("Qwen3-Omni-Duplex Stage 0 does not take reference audio")
         self._load_supported_speakers(model_config)
-        voice = self._resolve_voice(config.voice)
+        voice = self._resolve_voice(config.voice, system_audio_count=self._system_audio_count(config))
         # Record the sentence actually encoded. Later updates compare against
         # this, not against a missing field.
         self._instructions_model_config = model_config
@@ -522,7 +539,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         updated = dict(current)
         # The candidate carries the voice in use unless the update named another
         # one or cleared it, so resolving it here keeps the next turn honest.
-        updated["voice"] = self._resolve_voice(config.voice)
+        updated["voice"] = self._resolve_voice(config.voice, system_audio_count=self._system_audio_count(config))
         requested = _effective_instructions(config.instructions)
         current_effective = _effective_instructions(updated.get("instructions"))
         if requested != current_effective:
