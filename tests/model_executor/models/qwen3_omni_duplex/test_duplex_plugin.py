@@ -395,7 +395,7 @@ async def test_runtime_config_refuses_a_voice_the_checkpoint_does_not_declare(
 
 
 @pytest.mark.asyncio
-async def test_clone_needs_a_voice_reference_in_the_system_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_clone_needs_a_voice_reference_this_stage_cannot_carry(monkeypatch: pytest.MonkeyPatch) -> None:
     plugin = Qwen3OmniDuplexPlugin(lambda *_args: None)
     monkeypatch.setattr(plugin, "_encode_system_prefix", lambda model_config, instructions: (1, 2, 3))
 
@@ -403,38 +403,30 @@ async def test_clone_needs_a_voice_reference_in_the_system_prompt(monkeypatch: p
         await plugin.prepare_runtime_config(DuplexSessionConfig(voice="clone"), model_config=_model_config())
 
     assert rejected.value.code == "invalid_speaker"
-    # ``clone`` is row 2300, which only a Voice Reference fills. The gate is the
-    # system prompt having no audio, not the name: the reference refuses a clone
-    # sample the same way, and selects the row once the audio is there.
+    # Row 2300 is a frozen zero row, so the name promises the client's own voice
+    # and would speak an unconditioned row instead. The stage encodes the system
+    # prompt as text, so it has nothing to fill the row with.
     assert str(rejected.value) == (
-        "Qwen3-Omni-Duplex voice 'clone' requires a Voice Reference audio in the system prompt, "
-        "but the system prompt has none"
+        "Qwen3-Omni-Duplex voice 'clone' needs a Voice Reference audio in the system prompt, "
+        "but this stage encodes the system prompt as text and cannot carry one"
     )
 
 
-def test_clone_resolves_once_the_system_prompt_carries_a_reference() -> None:
+def test_audio_in_the_system_prompt_does_not_stand_for_a_reference() -> None:
+    # A checkpoint that does register the reserved row still cannot serve it.
+    # The reference's protocol makes the speaker field the declaration and lets
+    # non-clone samples carry unrelated audio, so "the prompt has audio" does
+    # not mean "that audio is the Voice Reference".
     plugin = Qwen3OmniDuplexPlugin(lambda *_args: None)
     plugin._load_supported_speakers(_model_config({**_SPEAKER_ROWS, "clone": 2300}))
+    assert "clone" in plugin._supported_speakers
 
-    # With the reference audio present, the name maps to the reserved row, so
-    # the clone gate is the audio count and not the name.
-    assert plugin._resolve_voice("Clone", system_audio_count=1) == "clone"
-    # The merged checkpoint registers no clone row, and the Talker would fall
-    # back to its default voice rather than speak the reference.
-    undeclared = Qwen3OmniDuplexPlugin(lambda *_args: None)
-    undeclared._load_supported_speakers(_model_config())
     with pytest.raises(DuplexRuntimeConfigError) as rejected:
-        undeclared._resolve_voice("clone", system_audio_count=1)
-    assert "register the row in talker_config.speaker_id" in str(rejected.value)
+        plugin._resolve_voice(" Clone ")
 
-
-def test_an_audio_tag_in_the_instructions_is_text_not_audio() -> None:
-    plugin = Qwen3OmniDuplexPlugin(lambda *_args: None)
-
-    # The stage encodes the instructions as tokens, so a tag would reach the
-    # model as characters; only a channel that carries audio embeddings fills
-    # the clone row.
-    assert plugin._system_audio_count(DuplexSessionConfig(instructions="<audio> speak like this")) == 0
+    assert "cannot carry one" in str(rejected.value)
+    # The declared voices still resolve.
+    assert plugin._resolve_voice("aiden") == "aiden"
 
 
 @pytest.mark.asyncio
@@ -466,6 +458,11 @@ def test_a_voice_update_selects_the_voice_the_next_turn_opens_with() -> None:
     with pytest.raises(DuplexRuntimeConfigError) as rejected:
         plugin.runtime_config_for_update(DuplexSessionConfig(voice="alloy"), current)
     assert rejected.value.code == "invalid_speaker"
+    # ``clone`` is refused on the update path too, so a session cannot acquire
+    # the row it could not open with.
+    with pytest.raises(DuplexRuntimeConfigError) as cloned:
+        plugin.runtime_config_for_update(DuplexSessionConfig(voice="clone"), current)
+    assert cloned.value.code == "invalid_speaker"
 
 
 def test_later_appends_reserve_the_unit_end_slot() -> None:
