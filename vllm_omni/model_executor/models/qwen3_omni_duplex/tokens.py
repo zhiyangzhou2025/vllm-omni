@@ -35,6 +35,10 @@ class DuplexTokenIDs:
 
 DUPLEX_TOKENS = DuplexTokenIDs()
 DUPLEX_TOKEN_IDS = frozenset(getattr(DUPLEX_TOKENS, name) for name in DUPLEX_TOKENS.__dataclass_fields__)
+# A cloned voice is not a checkpoint row: the reference runtime writes the
+# sample's voice into ``CLONE_SPEAKER_ID``, so the name resolves to that row
+# whether or not a checkpoint declares it.
+CLONE_SPEAKER_NAME = "clone"
 # ``talker.model.codec_embedding`` row a cloned voice is written to. The training
 # side keeps it exactly zero and leaves the four rows above it to the official
 # built-in voices, so it is a protocol constant rather than something a

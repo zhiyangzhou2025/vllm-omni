@@ -11,7 +11,11 @@ from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 from vllm_omni.engine.duplex.config import DuplexSessionConfig
 from vllm_omni.engine.duplex.contracts import DuplexFence
-from vllm_omni.engine.duplex.plugin import load_duplex_plugin, validate_duplex_plugin_sampling
+from vllm_omni.engine.duplex.plugin import (
+    DuplexRuntimeConfigError,
+    load_duplex_plugin,
+    validate_duplex_plugin_sampling,
+)
 from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.plugin import (
     DEFAULT_INSTRUCTIONS,
     INPUT_SAMPLE_RATE_HZ,
@@ -341,6 +345,98 @@ async def test_runtime_config_rejects_reference_audio_and_keeps_a_locked_prompt(
     plugin.runtime_config_for_update(echo, {"instructions": "new"})
     assert echo.instructions == "new"
     assert echo.modalities == ["audio"]
+
+
+# The deployed merged checkpoint's ``talker_config.speaker_id``.
+_SPEAKER_ROWS = {"chelsie": 2301, "ethan": 2302, "aiden": 2303}
+
+
+def _model_config(speakers: dict[str, int] | None = _SPEAKER_ROWS) -> SimpleNamespace:
+    """Stage 0's model config: the full Omni config, carrying the Talker's table."""
+    talker_config = SimpleNamespace() if speakers is None else SimpleNamespace(speaker_id=speakers)
+    return SimpleNamespace(hf_config=SimpleNamespace(talker_config=talker_config))
+
+
+@pytest.mark.asyncio
+async def test_runtime_config_resolves_the_voice_the_session_asks_for(monkeypatch: pytest.MonkeyPatch) -> None:
+    plugin = Qwen3OmniDuplexPlugin(lambda *_args: None)
+    monkeypatch.setattr(plugin, "_encode_system_prefix", lambda model_config, instructions: (1, 2, 3))
+
+    runtime = await plugin.prepare_runtime_config(DuplexSessionConfig(voice=" Aiden "), model_config=_model_config())
+
+    # The checkpoint's rows are keyed by the lowercase name.
+    assert runtime["voice"] == "aiden"
+
+
+@pytest.mark.asyncio
+async def test_runtime_config_leaves_the_default_voice_to_the_checkpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    plugin = Qwen3OmniDuplexPlugin(lambda *_args: None)
+    monkeypatch.setattr(plugin, "_encode_system_prefix", lambda model_config, instructions: (1, 2, 3))
+
+    for asked in (None, "", "   "):
+        runtime = await plugin.prepare_runtime_config(
+            DuplexSessionConfig(voice=asked), model_config=_model_config()
+        )
+        assert runtime["voice"] is None
+
+
+@pytest.mark.asyncio
+async def test_runtime_config_refuses_a_voice_the_checkpoint_does_not_declare(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plugin = Qwen3OmniDuplexPlugin(lambda *_args: None)
+    monkeypatch.setattr(plugin, "_encode_system_prefix", lambda model_config, instructions: (1, 2, 3))
+
+    with pytest.raises(DuplexRuntimeConfigError) as rejected:
+        await plugin.prepare_runtime_config(DuplexSessionConfig(voice="alloy"), model_config=_model_config())
+
+    assert rejected.value.code == "invalid_speaker"
+    assert "aiden, chelsie, ethan" in str(rejected.value)
+
+
+@pytest.mark.asyncio
+async def test_clone_needs_a_voice_reference_this_stage_cannot_carry(monkeypatch: pytest.MonkeyPatch) -> None:
+    plugin = Qwen3OmniDuplexPlugin(lambda *_args: None)
+    monkeypatch.setattr(plugin, "_encode_system_prefix", lambda model_config, instructions: (1, 2, 3))
+
+    with pytest.raises(DuplexRuntimeConfigError) as rejected:
+        await plugin.prepare_runtime_config(DuplexSessionConfig(voice="clone"), model_config=_model_config())
+
+    assert rejected.value.code == "invalid_speaker"
+    # ``clone`` is row 2300, which only a Voice Reference in the system prompt
+    # fills; the serving side has no way to carry one.
+    assert "Voice Reference" in str(rejected.value)
+
+
+@pytest.mark.asyncio
+async def test_a_checkpoint_without_a_speaker_table_cannot_take_a_voice(monkeypatch: pytest.MonkeyPatch) -> None:
+    plugin = Qwen3OmniDuplexPlugin(lambda *_args: None)
+    monkeypatch.setattr(plugin, "_encode_system_prefix", lambda model_config, instructions: (1, 2, 3))
+
+    with pytest.raises(DuplexRuntimeConfigError) as rejected:
+        await plugin.prepare_runtime_config(
+            DuplexSessionConfig(voice="ethan"), model_config=_model_config(None)
+        )
+
+    assert rejected.value.code == "invalid_speaker"
+
+
+def test_a_voice_update_selects_the_voice_the_next_turn_opens_with() -> None:
+    plugin = Qwen3OmniDuplexPlugin(lambda *_args: None)
+    plugin._load_supported_speakers(_model_config())
+    current = {"instructions": DEFAULT_INSTRUCTIONS, "voice": "ethan", "duplex_session_key": "key"}
+
+    changed = plugin.runtime_config_for_update(DuplexSessionConfig(voice="CHELSIE"), current)
+    assert changed["voice"] == "chelsie"
+    # The update carries the voice in use unless it names another one, and an
+    # explicit clear removes it so the next turn opens on the default.
+    kept = plugin.runtime_config_for_update(DuplexSessionConfig(voice="chelsie"), current)
+    assert kept["voice"] == "chelsie"
+    cleared = plugin.runtime_config_for_update(DuplexSessionConfig(voice=None), {**current, "voice": "chelsie"})
+    assert cleared["voice"] is None
+    with pytest.raises(DuplexRuntimeConfigError) as rejected:
+        plugin.runtime_config_for_update(DuplexSessionConfig(voice="alloy"), current)
+    assert rejected.value.code == "invalid_speaker"
 
 
 def test_later_appends_reserve_the_unit_end_slot() -> None:

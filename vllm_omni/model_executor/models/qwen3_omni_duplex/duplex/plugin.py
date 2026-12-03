@@ -44,7 +44,14 @@ from vllm_omni.model_executor.models.qwen3_omni_duplex.stage0 import (
     UNIT_DURATION_MS,
     build_audio_window_prompt,
 )
-from vllm_omni.model_executor.models.qwen3_omni_duplex.tokens import DUPLEX_TOKENS
+from vllm_omni.model_executor.models.qwen3_omni_duplex.tokens import (
+    CLONE_SPEAKER_NAME,
+    DUPLEX_TOKENS,
+)
+from vllm_omni.utils.speakers import (
+    get_supported_speakers_from_hf_config,
+    validate_requested_speaker,
+)
 
 if TYPE_CHECKING:
     from vllm_omni.engine.duplex.session.tool_calls import ToolCallOrigin, ToolCallSettlement
@@ -115,6 +122,9 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         # The System 2 result each planned append carries, until the stage accepts it.
         self._pending_system2: dict[str, Mapping[str, object]] = {}
         self._tokenizers: dict[str, object] = {}
+        # The checkpoint's voices, loaded once from the stage-0 model config.
+        # ``None`` means "not attempted".
+        self._supported_speakers: set[str] | None = None
 
     def configure_pipeline(self, pipeline_config: object) -> None:
         stages = getattr(pipeline_config, "stages", ()) or ()
@@ -425,12 +435,56 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             target_barge_in_latency_ms=None,
         )
 
+    def _load_supported_speakers(self, model_config: object | None) -> None:
+        if self._supported_speakers is not None or model_config is None:
+            return
+        try:
+            # Stage 0's config is the full Omni config; the voice rows are the
+            # Talker's ``talker_config.speaker_id`` mapping.
+            self._supported_speakers = get_supported_speakers_from_hf_config(model_config.hf_config)
+        except Exception:
+            logger.warning("Qwen3-Omni-Duplex could not read the checkpoint's voice list", exc_info=True)
+            self._supported_speakers = set()
+
+    def _resolve_voice(self, requested: object) -> str | None:
+        """The voice a session speaks with, or ``None`` for the checkpoint's default.
+
+        The Talker conditions a turn on one ``codec_embedding`` row, so a name
+        the checkpoint does not declare has no row to open on. It is refused
+        here rather than left to the Talker, which would draw the default voice
+        instead. ``clone`` is a row the training side keeps for a voice written
+        from a Voice Reference in the system prompt; this stage carries no such
+        audio, so it is refused too.
+        """
+        if not isinstance(requested, str) or not requested.strip():
+            return None
+        name = requested.lower().strip()
+        supported = self._supported_speakers or set()
+        if name == CLONE_SPEAKER_NAME:
+            raise DuplexRuntimeConfigError(
+                f"Qwen3-Omni-Duplex speaks {CLONE_SPEAKER_NAME!r} only from a Voice Reference in the "
+                "system prompt, which this stage cannot carry",
+                code="invalid_speaker",
+            )
+        if not supported:
+            raise DuplexRuntimeConfigError(
+                f"Cannot select voice {requested!r}: the stage-0 model config declares no "
+                "talker_config.speaker_id",
+                code="invalid_speaker",
+            )
+        try:
+            return validate_requested_speaker(name, supported)
+        except ValueError as exc:
+            raise DuplexRuntimeConfigError(str(exc), code="invalid_speaker") from exc
+
     async def prepare_runtime_config(
         self, config: DuplexSessionConfig, *, model_config: object | None
     ) -> dict[str, object]:
         self.validate_client_extra_body(config.extra_body)
         if config.ref_audio:
             raise DuplexRuntimeConfigError("Qwen3-Omni-Duplex Stage 0 does not take reference audio")
+        self._load_supported_speakers(model_config)
+        voice = self._resolve_voice(config.voice)
         # Record the sentence actually encoded. Later updates compare against
         # this, not against a missing field.
         self._instructions_model_config = model_config
@@ -442,6 +496,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         return {
             "model_type": PLUGIN_ID,
             "instructions": effective,
+            "voice": voice,
             "system_prefix_token_ids": list(prefix),
             "duplex_session_key": uuid4().hex,
         }
@@ -455,6 +510,9 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         current: Mapping[str, object],
     ) -> dict[str, object]:
         updated = dict(current)
+        # The candidate carries the voice in use unless the update named another
+        # one or cleared it, so resolving it here keeps the next turn honest.
+        updated["voice"] = self._resolve_voice(config.voice)
         requested = _effective_instructions(config.instructions)
         current_effective = _effective_instructions(updated.get("instructions"))
         if requested != current_effective:
