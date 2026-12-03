@@ -269,6 +269,50 @@ def test_thinker2talker_hands_the_talker_only_tokens_from_speak_on(signal: list[
     assert append["hidden_states"]["duplex_talker_append"] == rows[second_start + speak_at :].tolist()
 
 
+def _speak_turn(*, voice: object = "aiden") -> tuple[dict, dict]:
+    """The first and the second window of one speak turn, as the Talker receives them."""
+    prefix_len = 9
+    first = [DUPLEX_TOKENS.speak, 100, DUPLEX_TOKENS.unit_end]
+    second = [DUPLEX_TOKENS.speak, 101, DUPLEX_TOKENS.turn_eos, DUPLEX_TOKENS.unit_end]
+    first_rows = prefix_len + AUDIO_WINDOW_PROMPT_TOKENS + len(first) - 1
+    total_rows = first_rows + 1 + AUDIO_WINDOW_PROMPT_TOKENS + len(second) - 1
+    rows = torch.arange(total_rows * 2, dtype=torch.float32).reshape(total_rows, 2)
+    runtime_config: dict = {"system_prefix_token_ids": list(range(prefix_len))}
+    if voice is not None:
+        runtime_config["voice"] = voice
+    context = SimpleNamespace(bridge_states={"duplex": {"runtime_config": runtime_config}})
+
+    def forward(token_ids: list[int], n_rows: int) -> dict:
+        multimodal = {
+            "hidden_states": {"layers": {0: rows[:n_rows].clone(), 24: rows[:n_rows].clone()}},
+            "embed": {"tts_bos": rows[:1], "tts_eos": rows[:1], "tts_pad": rows[:1]},
+        }
+        output = SimpleNamespace(
+            outputs=[SimpleNamespace(cumulative_token_ids=token_ids, multimodal_output=multimodal)],
+            multimodal_output=multimodal,
+            prompt_token_ids=list(range(n_rows)),
+        )
+        return thinker2talker([output], _streaming_context=context)[0]["model_intermediate_buffer"]
+
+    return forward(first, first_rows), forward(first + second, total_rows)
+
+
+def test_the_turn_start_window_names_the_session_voice_to_the_talker() -> None:
+    start, append = _speak_turn(voice="aiden")
+
+    # The Talker spends the voice once, prefilling the turn's first window.
+    assert start["speaker"] == "aiden"
+    # A later window decodes from the turn's own context and must not resend it.
+    assert "speaker" not in append
+
+
+def test_a_session_that_asked_for_no_voice_sends_none() -> None:
+    start, append = _speak_turn(voice=None)
+
+    assert "speaker" not in start
+    assert "speaker" not in append
+
+
 @pytest.mark.parametrize("remaining_capacity", [1, AUDIO_WINDOW_PROMPT_TOKENS + 31])
 @pytest.mark.parametrize("enforce_eager,async_scheduling", [(True, False), (False, False), (False, True)])
 def test_history_trim_detaches_only_its_own_kv_pages_until_worker_ack(

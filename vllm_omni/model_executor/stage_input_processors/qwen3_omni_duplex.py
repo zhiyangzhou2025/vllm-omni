@@ -225,6 +225,11 @@ def thinker2talker(
                 # A new turn starts the Talker over from this context.
                 "meta": {**meta, "replace_streaming_prompt": True},
             }
+            # The Talker picks the voice it opens the turn with while it
+            # prefills, so the choice rides this window and no later one.
+            voice = duplex["runtime_config"].get("voice")
+            if isinstance(voice, str) and voice.strip():
+                buffer["speaker"] = voice
             talker_prompt = [0] * (len(prompt_ids) + BOOTSTRAP_ROWS)
         else:
             buffer = {
