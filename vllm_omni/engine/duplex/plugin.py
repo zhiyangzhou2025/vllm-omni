@@ -567,7 +567,14 @@ class DuplexModelPlugin(ABC):
         self, config: DuplexSessionConfig, *, model_config: ModelConfig | None
     ) -> dict[str, object]: ...
 
-    def drops_locked_instruction_updates(self) -> bool:
+    async def prepare_session(
+        self, config: DuplexSessionConfig, *, model_config: ModelConfig | None
+    ) -> tuple[dict[str, object], DuplexModelSessionState]:
+        """准备会话运行时配置和不参与传输的模型状态。"""
+        runtime = await self.prepare_runtime_config(config, model_config=model_config)
+        return runtime, self.create_session_state()
+
+    def drops_locked_instruction_updates(self, runtime_config: Mapping[str, object] | None = None) -> bool:
         """After the context is locked, drop an instructions change instead of rejecting the update.
 
         Default models reject the whole ``session.update``. A model that returns

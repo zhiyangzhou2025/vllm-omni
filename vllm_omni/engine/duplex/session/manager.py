@@ -574,7 +574,7 @@ class DuplexSessionManager:
             config = message.session_config
             self.plugin.validate_client_extra_body(config.extra_body)
             try:
-                runtime_config = await self.plugin.prepare_runtime_config(config, model_config=self.model_config)
+                runtime_config, model_state = await self.plugin.prepare_session(config, model_config=self.model_config)
             except DuplexRuntimeConfigError:
                 raise
             except ValueError as exc:
@@ -589,10 +589,10 @@ class DuplexSessionManager:
                 _runtime_config=dict(runtime_config),
                 num_stages=self.stage_port.stage_count,
                 log_stats=self.log_stats,
+                model_state=model_state,
             )
             # Validates the plugin's sampling policy for this runtime config before admission.
             self.sampling_params_for(session)
-            session.model_state = self.plugin.create_session_state()
             runner = DuplexSessionRunner(
                 session=session,
                 plugin=self.plugin,

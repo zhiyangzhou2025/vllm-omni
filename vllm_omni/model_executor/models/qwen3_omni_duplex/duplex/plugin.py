@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
@@ -21,11 +22,19 @@ from vllm_omni.engine.duplex.contracts import (
 )
 from vllm_omni.engine.duplex.plugin import DuplexModelPlugin, DuplexModelSessionState, DuplexRuntimeConfigError
 from vllm_omni.model_executor.common.duplex.payload import decode_pcm_f32le_payload
+from vllm_omni.model_executor.models.qwen3_omni_duplex.audio_window import extract_audio_features
 from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.data_plane import (
     FUNCTION_CALL_KEY,
     SYSTEM2_CANCEL,
     SYSTEM2_LAUNCH,
     Qwen3OmniDuplexDataPlane,
+)
+from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.input import (
+    SYSTEM_ITEMS_KEY,
+    SystemItem,
+    SystemPrefix,
+    build_system_prefix,
+    load_system_items,
 )
 from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.sampling import (
     MAX_GENERATED_TOKENS_PER_WINDOW,
@@ -35,7 +44,9 @@ from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.sampling import (
 from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.session import (
     Qwen3OmniDuplexSessionState,
 )
+from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.talker_row import SYSTEM_AUDIO_SPANS_KEY
 from vllm_omni.model_executor.models.qwen3_omni_duplex.stage0 import (
+    AUDIO_WINDOW_PROMPT_TOKENS,
     INPUT_SAMPLE_RATE_HZ,
     INPUT_SAMPLES_PER_UNIT,
     TOOL_BLOCK_END,
@@ -54,6 +65,12 @@ from vllm_omni.utils.speakers import (
 )
 
 if TYPE_CHECKING:
+    import numpy as np
+    import torch
+    from numpy.typing import NDArray
+    from transformers import PreTrainedTokenizerBase
+    from vllm.config import ModelConfig
+
     from vllm_omni.engine.duplex.session.tool_calls import ToolCallOrigin, ToolCallSettlement
 
 logger = init_logger(__name__)
@@ -123,7 +140,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         self._instructions_model_config: object | None = None
         # The System 2 result each planned append carries, until the stage accepts it.
         self._pending_system2: dict[str, Mapping[str, object]] = {}
-        self._tokenizers: dict[str, object] = {}
+        self._tokenizers: dict[str, PreTrainedTokenizerBase] = {}
         # The checkpoint's voices, loaded once from the stage-0 model config.
         # ``None`` means "not attempted".
         self._supported_speakers: set[str] | None = None
@@ -470,20 +487,6 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             logger.warning("Qwen3-Omni-Duplex could not read the checkpoint's voice list", exc_info=True)
             self._supported_speakers = set()
 
-    def _system_audio_count(self, config: DuplexSessionConfig) -> int:
-        """Audio items in the session's system prompt.
-
-        A caller may name ``clone`` only when the system prompt carries audio;
-        the count is what decides case (c) of the voice contract. This stage
-        encodes ``instructions`` as text and nothing else, so every session it
-        can open today counts 0: a literal ``<audio>`` tag is characters, and
-        ``ref_audio`` is not a system-prompt item -- it is refused here. A
-        channel that carries system audio updates this count, and the gate then
-        opens the reserved row without any further change.
-        """
-        del config
-        return 0
-
     def _resolve_voice(self, requested: object, *, system_audio_count: int) -> str | None:
         """The voice a session speaks with, or ``None`` for the checkpoint's default.
 
@@ -511,8 +514,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             # The reference requires a non-empty ``talker_config.speaker_id``
             # mapping before it resolves any name, ``clone`` included.
             raise DuplexRuntimeConfigError(
-                f"Cannot select voice {requested!r}: the stage-0 model config declares no "
-                "talker_config.speaker_id",
+                f"Cannot select voice {requested!r}: the stage-0 model config declares no talker_config.speaker_id",
                 code="invalid_speaker",
             )
         if name == CLONE_SPEAKER_NAME:
@@ -528,6 +530,60 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         except ValueError as exc:
             raise DuplexRuntimeConfigError(str(exc), code="invalid_speaker") from exc
 
+    async def prepare_session(
+        self, config: DuplexSessionConfig, *, model_config: ModelConfig | None
+    ) -> tuple[dict[str, object], Qwen3OmniDuplexSessionState]:
+        if SYSTEM_ITEMS_KEY not in config.extra_body:
+            runtime = await self.prepare_runtime_config(config, model_config=model_config)
+            return runtime, self.create_session_state()
+        self.validate_client_extra_body(config.extra_body)
+        if config.ref_audio:
+            raise DuplexRuntimeConfigError("Qwen3-Omni-Duplex Stage 0 does not take reference audio")
+        if config.instructions:
+            raise DuplexRuntimeConfigError(
+                "system_items cannot be combined with instructions", code="invalid_system_items"
+            )
+        items = await load_system_items(config.extra_body[SYSTEM_ITEMS_KEY], model_config=model_config)
+        prefix = await asyncio.to_thread(self._encode_system_items, model_config, items)
+        self._load_supported_speakers(model_config)
+        voice = self._resolve_voice(config.voice, system_audio_count=len(prefix.audio))
+        config.instructions = None
+        config.extra_body.pop(SYSTEM_ITEMS_KEY)
+        state = self.create_session_state()
+        state.system_audio_features = prefix.audio
+        return {
+            "model_type": PLUGIN_ID,
+            "instructions": None,
+            "voice": voice,
+            "system_prefix_token_ids": list(prefix.token_ids),
+            SYSTEM_AUDIO_SPANS_KEY: [[item.start, item.stop] for item in prefix.audio],
+            "duplex_session_key": uuid4().hex,
+        }, state
+
+    def _encode_system_items(self, model_config: ModelConfig | None, items: list[SystemItem]) -> SystemPrefix:
+        from vllm.transformers_utils.processor import cached_processor_from_config
+
+        tokenizer = self._tokenizer(model_config)
+        if tokenizer is None or model_config is None:
+            raise DuplexRuntimeConfigError("Qwen3-Omni-Duplex Stage 0 cannot encode the system prompt")
+        # 预留首窗、下一窗的闭合符及两窗各自的采样空间。
+        reserve = 2 * (AUDIO_WINDOW_PROMPT_TOKENS + MAX_GENERATED_TOKENS_PER_WINDOW) + 1
+        thinker = model_config.hf_config.thinker_config
+        audio_tokens = (thinker.audio_start_token_id, thinker.audio_token_id, thinker.audio_end_token_id)
+
+        def extract(waveform: NDArray[np.float32], rate: int) -> tuple[torch.Tensor, int]:
+            extractor = cached_processor_from_config(model_config).feature_extractor
+            return extract_audio_features(extractor, waveform, rate)
+
+        return build_system_prefix(
+            items,
+            encode_text=lambda text: tokenizer.encode(text, add_special_tokens=False),
+            special_ids=tokenizer.all_special_ids,
+            extract_features=extract,
+            audio_tokens=audio_tokens,
+            max_tokens=model_config.max_model_len - reserve,
+        )
+
     async def prepare_runtime_config(
         self, config: DuplexSessionConfig, *, model_config: object | None
     ) -> dict[str, object]:
@@ -535,7 +591,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         if config.ref_audio:
             raise DuplexRuntimeConfigError("Qwen3-Omni-Duplex Stage 0 does not take reference audio")
         self._load_supported_speakers(model_config)
-        voice = self._resolve_voice(config.voice, system_audio_count=self._system_audio_count(config))
+        voice = self._resolve_voice(config.voice, system_audio_count=0)
         # Record the sentence actually encoded. Later updates compare against
         # this, not against a missing field.
         self._instructions_model_config = model_config
@@ -552,8 +608,8 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             "duplex_session_key": uuid4().hex,
         }
 
-    def drops_locked_instruction_updates(self) -> bool:
-        return True
+    def drops_locked_instruction_updates(self, runtime_config: Mapping[str, object] | None = None) -> bool:
+        return runtime_config is None or SYSTEM_AUDIO_SPANS_KEY not in runtime_config
 
     def runtime_config_for_update(
         self,
@@ -563,10 +619,23 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         updated = dict(current)
         # The candidate carries the voice in use unless the update named another
         # one or cleared it, so resolving it here keeps the next turn honest.
-        updated["voice"] = self._resolve_voice(config.voice, system_audio_count=self._system_audio_count(config))
+        if SYSTEM_ITEMS_KEY in config.extra_body:
+            raise DuplexRuntimeConfigError(
+                "system_items is only accepted when opening a session", code="invalid_system_items"
+            )
+        spans = current.get(SYSTEM_AUDIO_SPANS_KEY)
+        updated["voice"] = self._resolve_voice(
+            config.voice, system_audio_count=len(spans) if isinstance(spans, list) else 0
+        )
         requested = _effective_instructions(config.instructions)
         current_effective = _effective_instructions(updated.get("instructions"))
-        if requested != current_effective:
+        if SYSTEM_AUDIO_SPANS_KEY in current:
+            if config.instructions:
+                raise DuplexRuntimeConfigError(
+                    "instructions cannot replace system_items", code="instructions_update_unsupported"
+                )
+            config.instructions = None
+        elif requested != current_effective:
             # The prefix is already in the KV cache. Drop the new sentence and
             # keep adopting the rest of this update.
             session_key = current.get("duplex_session_key")
@@ -590,7 +659,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             config.modalities = list(locked)
         return updated
 
-    def _tokenizer(self, model_config: object | None) -> object | None:
+    def _tokenizer(self, model_config: object | None) -> PreTrainedTokenizerBase | None:
         model_path = getattr(model_config, "model", None)
         if not isinstance(model_path, str) or not model_path:
             return None

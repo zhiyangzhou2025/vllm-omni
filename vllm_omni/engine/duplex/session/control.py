@@ -332,7 +332,7 @@ class SessionControl:
             # The prefix is already in the KV cache. Most models reject the
             # whole update. A model that drops the field keeps the sentence it
             # is already using and still adopts the rest, including modalities.
-            if not self._ctx.plugin.drops_locked_instruction_updates():
+            if not self._ctx.plugin.drops_locked_instruction_updates(session.runtime_config):
                 self._out.emit_error(
                     "instructions_update_unsupported",
                     "session.update cannot change instructions after the native duplex context is initialized",
