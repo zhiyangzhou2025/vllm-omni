@@ -60,6 +60,22 @@ def select_window_span(
     return window.input_ids[token_offset:end], window.embeddings[token_offset:end]
 
 
+def extract_audio_features(
+    extractor: Callable,
+    waveform: np.ndarray,
+    sample_rate_hz: int,
+) -> tuple[torch.Tensor, int]:
+    features = extractor(
+        waveform,
+        sampling_rate=sample_rate_hz,
+        return_tensors="pt",
+        return_attention_mask=True,
+    )
+    mask = features.attention_mask.bool()
+    valid = features.input_features.permute(0, 2, 1)[mask].permute(1, 0)
+    return valid, int(mask.sum())
+
+
 def build_audio_window(
     *,
     waveform: np.ndarray,

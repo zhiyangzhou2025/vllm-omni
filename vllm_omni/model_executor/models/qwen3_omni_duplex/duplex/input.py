@@ -1,17 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""PCM buffer that emits one exact 0.48-second window per append."""
+"""系统提示词的音频处理与 0.48 秒实时 PCM 缓冲。"""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TypeAlias
 from urllib.parse import urlsplit
 
 import numpy as np
 import pybase64 as base64
+import torch
 from numpy.typing import NDArray
 from vllm import envs
 from vllm.multimodal.media import MediaConnector
@@ -19,12 +20,69 @@ from vllm.multimodal.media.audio import AudioMediaIO
 
 from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError, PcmAppendBuffer, PcmAppendReservation
 from vllm_omni.model_executor.models.qwen3_omni_duplex.stage0 import INPUT_SAMPLE_RATE_HZ, INPUT_SAMPLES_PER_UNIT
+from vllm_omni.model_executor.models.qwen3_omni_duplex.tokens import DUPLEX_TOKEN_IDS
 
 SYSTEM_ITEMS_KEY = "system_items"
 _MAX_SYSTEM_ITEMS = 16
 _MAX_SYSTEM_INPUT_CHARS = 8 * 1024 * 1024
 _MAX_SYSTEM_AUDIO_SAMPLES = 30 * INPUT_SAMPLE_RATE_HZ
 SystemItem: TypeAlias = str | NDArray[np.float32]
+
+
+@dataclass(frozen=True, slots=True)
+class SystemAudioFeatures:
+    start: int
+    stop: int
+    features: torch.Tensor = field(repr=False)
+    feature_length: int
+
+
+@dataclass(frozen=True, slots=True)
+class SystemPrefix:
+    token_ids: tuple[int, ...]
+    audio: tuple[SystemAudioFeatures, ...]
+
+
+def build_system_prefix(
+    items: Sequence[SystemItem],
+    *,
+    encode_text: Callable[[str], Sequence[int]],
+    special_ids: Collection[int],
+    extract_features: Callable[[NDArray[np.float32], int], tuple[torch.Tensor, int]],
+    audio_tokens: tuple[int, int, int],
+    max_tokens: int,
+) -> SystemPrefix:
+    from vllm.model_executor.models.qwen3_omni_moe_thinker import _get_feat_extract_output_lengths
+
+    start_id, pad_id, end_id = audio_tokens
+    blocked_ids = set(special_ids) | DUPLEX_TOKEN_IDS | set(audio_tokens)
+    ids = list(encode_text("<|im_start|>system\n"))
+    footer = tuple(encode_text("<|im_end|>\n"))
+    audio: list[SystemAudioFeatures] = []
+
+    def check_budget(rows: int, index: int | None = None) -> None:
+        if len(ids) + rows + len(footer) > max_tokens:
+            raise _system_item_error("system prefix exceeds the token budget", index)
+
+    check_budget(0)
+    for index, item in enumerate(items):
+        if isinstance(item, str):
+            text_ids = encode_text(item)
+            if not blocked_ids.isdisjoint(text_ids):
+                raise _system_item_error("text contains a reserved token", index)
+            check_budget(len(text_ids), index)
+            ids.extend(text_ids)
+            continue
+        features, feature_length = extract_features(item, INPUT_SAMPLE_RATE_HZ)
+        rows = int(_get_feat_extract_output_lengths(torch.tensor([feature_length])).item())
+        if rows <= 0:
+            raise _system_item_error("audio is too short to produce model features", index)
+        check_budget(rows + 2, index)
+        start = len(ids) + 1
+        ids.extend((start_id, *([pad_id] * rows), end_id))
+        audio.append(SystemAudioFeatures(start, start + rows, features, feature_length))
+    ids.extend(footer)
+    return SystemPrefix(tuple(ids), tuple(audio))
 
 
 def _system_item_error(message: str, index: int | None = None) -> DuplexRuntimeConfigError:

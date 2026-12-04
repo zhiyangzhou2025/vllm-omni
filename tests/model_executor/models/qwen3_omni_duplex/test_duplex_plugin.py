@@ -5,11 +5,13 @@
 import asyncio
 import io
 import wave
+from functools import partial
 from types import SimpleNamespace
 
 import numpy as np
 import pybase64 as base64
 import pytest
+from transformers import WhisperFeatureExtractor
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 from vllm_omni.engine.duplex.config import DuplexSessionConfig
@@ -19,7 +21,8 @@ from vllm_omni.engine.duplex.plugin import (
     load_duplex_plugin,
     validate_duplex_plugin_sampling,
 )
-from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.input import load_system_items
+from vllm_omni.model_executor.models.qwen3_omni_duplex.audio_window import extract_audio_features
+from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.input import build_system_prefix, load_system_items
 from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.plugin import (
     DEFAULT_INSTRUCTIONS,
     INPUT_SAMPLE_RATE_HZ,
@@ -122,6 +125,51 @@ def test_system_items_enforce_audio_url_policy(url: str, message: str) -> None:
     with pytest.raises(DuplexRuntimeConfigError, match=message):
         asyncio.run(
             load_system_items([{"type": "audio_url", "audio_url": {"url": url}}], model_config=SimpleNamespace())
+        )
+
+
+_SYSTEM_TEXT_IDS = {"<|im_start|>system\n": [1, 2], "<|im_end|>\n": [3, 4], "literal <audio>": [5], "tail": [6]}
+_SYSTEM_AUDIO_IDS = (151669, 151675, 151670)
+
+
+def test_system_prefix_counts_whisper_rows_and_preserves_item_order() -> None:
+    prefix = build_system_prefix(
+        ["literal <audio>", np.zeros(7680, dtype=np.float32), "tail", np.zeros(15360, dtype=np.float32)],
+        encode_text=_SYSTEM_TEXT_IDS.__getitem__,
+        special_ids={1, 3},
+        extract_features=partial(extract_audio_features, WhisperFeatureExtractor(feature_size=128)),
+        audio_tokens=_SYSTEM_AUDIO_IDS,
+        max_tokens=28,
+    )
+    start, pad, end = _SYSTEM_AUDIO_IDS
+    assert prefix.token_ids == (1, 2, 5, start, *([pad] * 6), end, 6, start, *([pad] * 12), end, 3, 4)
+    assert [(item.start, item.stop, item.feature_length) for item in prefix.audio] == [(4, 10, 48), (13, 25, 96)]
+    assert [tuple(item.features.shape) for item in prefix.audio] == [(128, 48), (128, 96)]
+
+
+@pytest.mark.parametrize("token", [1, DUPLEX_TOKENS.unit_start, _SYSTEM_AUDIO_IDS[1]])
+def test_system_prefix_rejects_reserved_tokens_in_text(token: int) -> None:
+    encode = {**_SYSTEM_TEXT_IDS, "reserved": [token]}
+    with pytest.raises(DuplexRuntimeConfigError, match="text contains a reserved token"):
+        build_system_prefix(
+            ["reserved"],
+            encode_text=encode.__getitem__,
+            special_ids={1, 3},
+            extract_features=partial(extract_audio_features, WhisperFeatureExtractor()),
+            audio_tokens=_SYSTEM_AUDIO_IDS,
+            max_tokens=32,
+        )
+
+
+def test_system_prefix_budget_counts_audio_boundaries_and_footer() -> None:
+    with pytest.raises(DuplexRuntimeConfigError, match="system prefix exceeds the token budget"):
+        build_system_prefix(
+            [np.zeros(7680, dtype=np.float32)],
+            encode_text=_SYSTEM_TEXT_IDS.__getitem__,
+            special_ids={1, 3},
+            extract_features=partial(extract_audio_features, WhisperFeatureExtractor()),
+            audio_tokens=_SYSTEM_AUDIO_IDS,
+            max_tokens=11,
         )
 
 

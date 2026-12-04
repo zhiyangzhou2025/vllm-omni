@@ -14,10 +14,7 @@ from collections.abc import Iterable, Iterator, Mapping
 from typing import Any
 
 import torch
-
 from vllm.config import CUDAGraphMode
-
-from vllm_omni.platforms import current_omni_platform
 
 from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import (
     Qwen3OmniMoeForConditionalGeneration,
@@ -26,6 +23,7 @@ from vllm_omni.model_executor.models.qwen3_omni_duplex.artifact import read_user
 from vllm_omni.model_executor.models.qwen3_omni_duplex.audio_window import (
     AUDIO_WINDOW_PROMPT_TOKENS,
     audio_window_from_duplex,
+    extract_audio_features,
 )
 from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.sampling import (
     Stage0Windows,
@@ -41,6 +39,7 @@ from vllm_omni.model_executor.models.qwen3_omni_duplex.tokens import (
     CLONE_SPEAKER_NAME,
     DUPLEX_TOKEN_IDS,
 )
+from vllm_omni.platforms import current_omni_platform
 
 # Stands in for every text token when asking a window what its phase allows.
 # Any id outside the protocol set works; the window never reads its value.
@@ -228,16 +227,7 @@ class Qwen3OmniDuplexForConditionalGeneration(Qwen3OmniMoeForConditionalGenerati
         return self.thinker.embed_input_ids(token_ids)
 
     def _extract_audio_features(self, samples: Any, sample_rate_hz: int) -> tuple[torch.Tensor, int]:
-        processor = self._duplex_feature_extractor()
-        features = processor(
-            samples,
-            sampling_rate=sample_rate_hz,
-            return_tensors="pt",
-            return_attention_mask=True,
-        )
-        mask = features.attention_mask.bool()
-        valid = features.input_features.permute(0, 2, 1)[mask].permute(1, 0)
-        return valid, int(mask.sum())
+        return extract_audio_features(self._duplex_feature_extractor(), samples, sample_rate_hz)
 
     def _encode_audio_features(self, features: torch.Tensor, feature_length: int) -> torch.Tensor:
         device = features.device
