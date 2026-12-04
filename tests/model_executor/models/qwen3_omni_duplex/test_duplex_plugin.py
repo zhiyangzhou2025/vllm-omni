@@ -11,18 +11,23 @@ from types import SimpleNamespace
 import numpy as np
 import pybase64 as base64
 import pytest
+import torch
 from transformers import WhisperFeatureExtractor
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 from vllm_omni.engine.duplex.config import DuplexSessionConfig
-from vllm_omni.engine.duplex.contracts import DuplexFence
+from vllm_omni.engine.duplex.contracts import DuplexFence, duplex_resource_request_id
 from vllm_omni.engine.duplex.plugin import (
     DuplexRuntimeConfigError,
     load_duplex_plugin,
     validate_duplex_plugin_sampling,
 )
 from vllm_omni.model_executor.models.qwen3_omni_duplex.audio_window import extract_audio_features
-from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.input import build_system_prefix, load_system_items
+from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.input import (
+    SystemAudioFeatures,
+    build_system_prefix,
+    load_system_items,
+)
 from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.plugin import (
     DEFAULT_INSTRUCTIONS,
     INPUT_SAMPLE_RATE_HZ,
@@ -187,11 +192,15 @@ def _plan(
     payload: object,
     prefix: tuple[int, ...] = _DEFAULT_PREFIX,
     seq: int = 1,
+    *,
+    request_id: str = "req",
+    fence: DuplexFence = DuplexFence(session_id="sess"),
+    session_config: dict[str, object] | None = None,
 ):
     return plugin.plan_append(
-        request_id="req",
-        fence=DuplexFence(session_id="sess"),
-        session_config={},
+        request_id=request_id,
+        fence=fence,
+        session_config={} if session_config is None else session_config,
         runtime_config={"system_prefix_token_ids": list(prefix)},
         seq=seq,
         turn_seq=1,
@@ -226,6 +235,50 @@ def test_plan_append_reserves_one_exact_window() -> None:
     assert plugin._submitted_prefix == {}
     plugin.commit_append_plan("req")
     assert plugin._submitted_prefix["req"] == _DEFAULT_PREFIX
+
+
+def test_system_audio_is_consumed_only_when_the_first_append_is_accepted() -> None:
+    plugin = Qwen3OmniDuplexPlugin(lambda *_args: None)
+    payload = _pcm(INPUT_SAMPLES_PER_UNIT)
+    state = plugin.create_session_state()
+    features = torch.ones((128, 48))
+    state.system_audio_features = (SystemAudioFeatures(2, 8, features, 48),)
+
+    def plan(seq: int = 1):
+        config = plugin.prepare_prompt_config({}, state=state, payload=payload)
+        return _plan(plugin, payload, seq=seq, session_config=config).prompt["model_intermediate_buffer"]["duplex"]
+
+    first = plan()
+    # 模拟下游拒绝：不调用 commit_append_plan，再规划同一个首窗。
+    retry = plan()
+    assert first["system_audio_features"] == retry["system_audio_features"] == [
+        (2, 8, features.numpy().tobytes(), 48)
+    ]
+    assert retry["session_config"] == {}
+    assert "system_audio_features" not in retry["runtime_config"]
+    assert state.system_audio_features
+
+    plugin.commit_append_plan("req")
+    assert state.system_audio_features == ()
+    assert "system_audio_features" not in plan(seq=2)
+
+
+def test_closing_a_session_drops_only_its_unaccepted_system_audio() -> None:
+    plugin = Qwen3OmniDuplexPlugin(lambda *_args: None)
+    payload = _pcm(INPUT_SAMPLES_PER_UNIT)
+    states = []
+    for name in ("left", "right"):
+        fence = DuplexFence(session_id=name)
+        state = plugin.create_session_state()
+        state.system_audio_features = (SystemAudioFeatures(2, 8, torch.ones((128, 48)), 48),)
+        config = plugin.prepare_prompt_config({}, state=state, payload=payload)
+        _plan(plugin, payload, request_id=duplex_resource_request_id(fence, "stage0"), fence=fence, session_config=config)
+        states.append(state)
+
+    plugin._close_session("left")
+
+    assert states[0].system_audio_features == ()
+    assert states[1].system_audio_features
 
 
 @pytest.mark.parametrize("samples", [0, INPUT_SAMPLES_PER_UNIT - 1, INPUT_SAMPLES_PER_UNIT + 1])

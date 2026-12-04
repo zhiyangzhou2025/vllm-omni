@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from vllm_omni.engine.duplex.plugin import DuplexModelSessionState
 from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.input import (
     Qwen3OmniDuplexPcmBuffer,
+    SystemAudioFeatures,
 )
 
 
@@ -18,6 +19,7 @@ class Qwen3OmniDuplexSessionState(DuplexModelSessionState):
     """PCM buffering for one session. Window protocol state lives on the worker."""
 
     audio_buffer: Qwen3OmniDuplexPcmBuffer = field(default_factory=Qwen3OmniDuplexPcmBuffer)
+    system_audio_features: tuple[SystemAudioFeatures, ...] = field(default=(), repr=False)
     input_since_commit: bool = False
     speech_since_commit: bool = False
     context_locked: bool = False

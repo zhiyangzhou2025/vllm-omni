@@ -19,7 +19,7 @@ from vllm_omni.engine.duplex.contracts import (
     DuplexOutputAction,
     DuplexOutputDecision,
 )
-from vllm_omni.engine.duplex.plugin import DuplexModelPlugin, DuplexRuntimeConfigError
+from vllm_omni.engine.duplex.plugin import DuplexModelPlugin, DuplexModelSessionState, DuplexRuntimeConfigError
 from vllm_omni.model_executor.common.duplex.payload import decode_pcm_f32le_payload
 from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.data_plane import (
     FUNCTION_CALL_KEY,
@@ -65,6 +65,7 @@ TOOL_BLOCK_TEMPLATE = "<|im_start|>tool\n{content}<|im_end|>\n"
 # names it once that append is planned.
 SYSTEM2_PENDING_KEY = "system2_pending_result"
 _SYSTEM2_SUBMITTED_KEY = "_qwen3_duplex_system2_submitted"
+_SYSTEM_AUDIO_STATE_KEY = "_qwen3_duplex_system_audio_state"
 # The session's system prompt, wrapped in the chat template. A client that sets
 # no instructions gets the reference runtime's prompt.
 DEFAULT_INSTRUCTIONS = "Streaming Omni Conversation."
@@ -112,6 +113,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         # a rejected append does not consume it.
         self._pending_prefix: dict[str, tuple[int, ...]] = {}
         self._submitted_prefix: dict[str, tuple[int, ...]] = {}
+        self._pending_system_audio: dict[str, Qwen3OmniDuplexSessionState] = {}
         # A speak turn's output modalities, snapshotted when its first window
         # closes. ``None`` means no turn is open. The live session value can
         # change while the turn's later windows are still being generated, so
@@ -156,6 +158,13 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             configured.append(params)
         return tuple(configured)
 
+    def prepare_prompt_config(
+        self, config: dict[str, object], *, state: DuplexModelSessionState, payload: dict[str, object]
+    ) -> dict[str, object]:
+        if isinstance(state, Qwen3OmniDuplexSessionState) and state.system_audio_features:
+            return {**config, _SYSTEM_AUDIO_STATE_KEY: state}
+        return config
+
     def plan_append(
         self,
         *,
@@ -191,6 +200,12 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             self._pending_system2[request_id] = result
         else:
             self._pending_system2.pop(request_id, None)
+        audio_state = session_config.get(_SYSTEM_AUDIO_STATE_KEY)
+        if _SYSTEM_AUDIO_STATE_KEY in session_config:
+            session_config = {key: value for key, value in session_config.items() if key != _SYSTEM_AUDIO_STATE_KEY}
+        system_audio = (
+            audio_state.system_audio_features if prefix and isinstance(audio_state, Qwen3OmniDuplexSessionState) else ()
+        )
         prompt = build_audio_window_prompt(
             request_id=request_id,
             fence=fence,
@@ -202,7 +217,10 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             final=final,
             prefix_token_ids=prefix,
             tool_token_ids=tool_token_ids,
+            system_audio_features=system_audio,
         )
+        if system_audio and isinstance(audio_state, Qwen3OmniDuplexSessionState):
+            self._pending_system_audio[request_id] = audio_state
         if isinstance(result, Mapping):
             prompt[_SYSTEM2_SUBMITTED_KEY] = result["call_id"]
         self._pending_prefix[request_id] = prefix
@@ -383,6 +401,9 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         prefix = self._pending_prefix.pop(request_id, None)
         if prefix is not None:
             self._submitted_prefix[request_id] = prefix
+        audio_state = self._pending_system_audio.pop(request_id, None)
+        if audio_state is not None:
+            audio_state.system_audio_features = ()
         result = self._pending_system2.pop(request_id, None)
         if result is not None:
             self.data_plane.submitted_result(request_id, str(result["generation_id"]), final=bool(result["final"]))
@@ -396,6 +417,9 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
                 self._speak_turn_modalities.pop(key, None)
                 self._pending_prefix.pop(request_id, None)
                 self._submitted_prefix.pop(request_id, None)
+                audio_state = self._pending_system_audio.pop(request_id, None)
+                if audio_state is not None:
+                    audio_state.system_audio_features = ()
                 self._pending_system2.pop(request_id, None)
 
     def create_session_state(self) -> Qwen3OmniDuplexSessionState:
