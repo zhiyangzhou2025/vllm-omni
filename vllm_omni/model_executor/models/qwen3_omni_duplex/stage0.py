@@ -6,10 +6,16 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+import numpy as np
 
 from vllm_omni.engine.duplex.contracts import DuplexFence
 from vllm_omni.engine.duplex.intermediate import build_duplex_append_prompt
 from vllm_omni.model_executor.models.qwen3_omni_duplex.tokens import DUPLEX_TOKENS
+
+if TYPE_CHECKING:
+    from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.input import SystemAudioFeatures
 
 INPUT_SAMPLES_PER_UNIT = 7680
 INPUT_SAMPLE_RATE_HZ = 16000
@@ -135,6 +141,7 @@ def build_audio_window_prompt(
     final: bool,
     prefix_token_ids: tuple[int, ...] = (),
     tool_token_ids: Sequence[int] = (),
+    system_audio_features: Sequence[SystemAudioFeatures] = (),
 ) -> dict[str, object]:
     """Reserve one exact 0.48-second audio window in the Stage 0 scheduler.
 
@@ -159,6 +166,25 @@ def build_audio_window_prompt(
         *tool_token_ids,
         *([token_id] * AUDIO_WINDOW_PROMPT_TOKENS),
     ]
+    model_fields: dict[str, object] = {
+        "model_type": "qwen3_omni_duplex",
+        "scheduler_token_id": token_id,
+        "audio_tokens_per_unit": AUDIO_TOKENS_PER_UNIT,
+        "input_samples_per_unit": INPUT_SAMPLES_PER_UNIT,
+    }
+    if system_audio_features:
+        if not prefix_token_ids:
+            raise ValueError("system audio features require the system prefix in this append")
+        # duplex 是嵌套字段，不能直接走顶层 Tensor 的序列化分支。
+        model_fields["system_audio_features"] = [
+            (
+                item.start,
+                item.stop,
+                item.features.detach().cpu().numpy().astype(np.float32, copy=False).tobytes(),
+                item.feature_length,
+            )
+            for item in system_audio_features
+        ]
     return build_duplex_append_prompt(
         request_id=request_id,
         fence=fence,
@@ -169,10 +195,5 @@ def build_audio_window_prompt(
         payload=payload,
         final=final,
         prompt_token_ids=prompt_token_ids,
-        model_fields={
-            "model_type": "qwen3_omni_duplex",
-            "scheduler_token_id": token_id,
-            "audio_tokens_per_unit": AUDIO_TOKENS_PER_UNIT,
-            "input_samples_per_unit": INPUT_SAMPLES_PER_UNIT,
-        },
+        model_fields=model_fields,
     )

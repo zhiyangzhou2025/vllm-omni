@@ -220,7 +220,8 @@ class Qwen3OmniDuplexForConditionalGeneration(Qwen3OmniMoeForConditionalGenerati
             if isinstance(cached, tuple) and cached[0] == start:
                 encoded = cached[1]
             else:
-                encoded = self._encode_audio_features(features, feature_length)
+                tensor = torch.frombuffer(bytearray(features), dtype=torch.float32).reshape(-1, feature_length)
+                encoded = self._encode_audio_features(tensor, feature_length)
             if encoded.shape != (stop - start, embeds.shape[-1]):
                 raise ValueError("Qwen3-Omni-Duplex system audio does not match its reserved embedding rows")
             left, right = max(start, token_offset), min(stop, span_end)

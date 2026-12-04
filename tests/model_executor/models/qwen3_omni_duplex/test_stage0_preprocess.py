@@ -1,13 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import msgspec
 import numpy as np
 import pytest
 import torch
 
+from vllm_omni.engine import AdditionalInformationPayload
+from vllm_omni.engine.duplex.contracts import DuplexFence
+from vllm_omni.engine.serialization import deserialize_additional_information, serialize_additional_information
+from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.input import SystemAudioFeatures
 from vllm_omni.model_executor.models.qwen3_omni_duplex.qwen3_omni_duplex import (
     Qwen3OmniDuplexForConditionalGeneration,
 )
+from vllm_omni.model_executor.models.qwen3_omni_duplex.stage0 import build_audio_window_prompt
 from vllm_omni.model_executor.models.qwen3_omni_duplex.tokens import DUPLEX_TOKENS
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -119,14 +125,28 @@ def test_prefill_slices_system_audio_and_the_live_window(monkeypatch) -> None:
         return (tag + torch.arange(feature_length, dtype=torch.float32)).reshape(-1, 1)
 
     monkeypatch.setattr(stage, "_encode_audio_features", encode)
-    positions = [(2, 6, torch.full((1, 4), 100.0), 4), (8, 11, torch.full((1, 3), 200.0), 3)]
-    full_ids = torch.tensor([*range(12), *([DUPLEX_TOKENS.unit_start] * 9)])
-    duplex = {
-        "data_plane": True,
-        "model_type": "qwen3_omni_duplex",
-        "payload": {"audio": np.zeros(7680, dtype=np.float32).tobytes(), "sample_rate_hz": 16000},
-        "system_audio_features": positions,
-    }
+    positions = [
+        SystemAudioFeatures(2, 6, torch.full((1, 4), 100.0), 4),
+        SystemAudioFeatures(8, 11, torch.full((1, 3), 200.0), 3),
+    ]
+    prompt = build_audio_window_prompt(
+        request_id="system-audio",
+        fence=DuplexFence("session"),
+        session_config={},
+        runtime_config={"system_audio_spans": [[2, 6], [8, 11]]},
+        seq=1,
+        turn_seq=1,
+        payload={"audio": np.zeros(7680, dtype=np.float32).tobytes(), "sample_rate_hz": 16000},
+        final=False,
+        prefix_token_ids=tuple(range(12)),
+        system_audio_features=positions,
+    )
+    full_ids = torch.tensor(prompt["prompt_token_ids"])
+    additional = serialize_additional_information(prompt["model_intermediate_buffer"])
+    wire = msgspec.msgpack.decode(msgspec.msgpack.encode(additional), type=AdditionalInformationPayload)
+    duplex = deserialize_additional_information(wire)["duplex"]
+    assert duplex["session_config"] == {}
+    assert duplex["runtime_config"] == {"system_audio_spans": [[2, 6], [8, 11]]}
 
     def preprocess(left, right, state):
         return stage.thinker_preprocess(
@@ -155,6 +175,6 @@ def test_prefill_slices_system_audio_and_the_live_window(monkeypatch) -> None:
 
 def test_prefill_rejects_system_audio_with_wrong_row_count() -> None:
     stage = _Stage0()
-    duplex = {"data_plane": True, "system_audio_features": [(1, 8, torch.zeros(128, 48), 48)]}
+    duplex = {"data_plane": True, "system_audio_features": [(1, 8, np.zeros((128, 48), np.float32).tobytes(), 48)]}
     with pytest.raises(ValueError, match="reserved embedding rows"):
         stage.thinker_preprocess(torch.arange(4), duplex=duplex, _omni_prompt_len=20)
