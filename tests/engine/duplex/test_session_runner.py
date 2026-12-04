@@ -2430,6 +2430,34 @@ async def test_session_update_rejects_instruction_changes_after_the_context_is_l
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("prompt_patch", [{"instructions": "later"}, {"extra_body": {"system_items": []}}])
+async def test_qwen_system_prompt_change_after_first_window_rejects_the_whole_update(monkeypatch, prompt_patch) -> None:
+    from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.plugin import Qwen3OmniDuplexPlugin
+
+    plugin = Qwen3OmniDuplexPlugin(_fake_encode_audio)
+    monkeypatch.setattr(plugin, "_encode_system_prefix", lambda _, instructions: (len(instructions),))
+    h = await open_harness(plugin=plugin, stage_count=3)
+    try:
+        events = await h.run(commands.UpdateSession(patch={"instructions": "before"}))
+        assert types(events) == ["session.updated"]
+        assert h.session.runtime_config["system_prefix_token_ids"] == [6]
+        await h.run(append_audio(7680))
+        assert h.runner.model_state.context_locked
+        previous_temperature = h.session.config.temperature
+        events = await h.run(commands.UpdateSession(patch={**prompt_patch, "temperature": 0.3}, event_id="evt-upd"))
+        assert types(events) == ["error"]
+        assert events[0].code == "instructions_update_unsupported"
+        assert events[0].related_event_id == "evt-upd"
+        assert h.session.config.instructions == "before"
+        assert h.session.config.temperature == previous_temperature
+        events = await h.run(commands.UpdateSession(patch={"temperature": 0.3}))
+        assert types(events) == ["session.updated"]
+        assert h.session.config.temperature == 0.3
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
 async def test_uncaught_session_update_error_names_that_update(monkeypatch: pytest.MonkeyPatch) -> None:
     """A failure outside the handled update branches still answers that command.
 

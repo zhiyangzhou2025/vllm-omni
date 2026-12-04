@@ -328,18 +328,6 @@ class SessionControl:
         if unsupported is not None:
             self._out.emit_error("unsupported_turn_detection", unsupported, event_id=realtime_event_id)
             return
-        if candidate_config.instructions != session.config.instructions and model_state.context_locked:
-            # The prefix is already in the KV cache. Most models reject the
-            # whole update. A model that drops the field keeps the sentence it
-            # is already using and still adopts the rest, including modalities.
-            if not self._ctx.plugin.drops_locked_instruction_updates(session.runtime_config):
-                self._out.emit_error(
-                    "instructions_update_unsupported",
-                    "session.update cannot change instructions after the native duplex context is initialized",
-                    event_id=realtime_event_id,
-                )
-                return
-            candidate_config.instructions = session.config.instructions
         requests_audio = any(str(modality).lower() == "audio" for modality in candidate_config.modalities)
         if (
             requests_audio
@@ -351,9 +339,12 @@ class SessionControl:
             )
             return
         try:
-            candidate_runtime_config = self._ctx.plugin.runtime_config_for_update(
+            candidate_runtime_config, install_model_state = await self._ctx.plugin.prepare_session_update(
                 candidate_config,
                 dict(session.runtime_config),
+                previous=session.config,
+                payload=payload,
+                state=model_state,
             )
             # Validate the sampling policy for the candidate before adopting it.
             self._ctx.plugin.configure_sampling_params(
@@ -381,6 +372,10 @@ class SessionControl:
             # The object serving applies. This is the patch apply_session_defaults
             # already accepted. Copy so a later mutation cannot rewrite the event.
             public = dict(payload)
+            if isinstance(extra := public.get("extra_body"), dict):
+                public["extra_body"] = {
+                    key: value for key, value in extra.items() if key in candidate_config.extra_body
+                }
             public["id"] = session.session_id
             return public
 
@@ -399,12 +394,17 @@ class SessionControl:
                 public["audio"] = audio
             return public
 
+        def adopt_runtime_config() -> None:
+            session.replace_runtime_config(candidate_runtime_config)
+            if install_model_state is not None:
+                install_model_state()
+
         previous_config = session.config
         runtime_adopted = False
         turn_committed = pending_turn_detection is None
         try:
             session.replace_config(candidate_config)
-            session.replace_runtime_config(candidate_runtime_config)
+            adopt_runtime_config()
             runtime_adopted = True
             try:
                 session.touch_lease(DuplexLeaseActivity.SIGNAL)
@@ -436,7 +436,7 @@ class SessionControl:
             # so dropping it is enough.
             if session.config is candidate_config and not runtime_adopted:
                 try:
-                    session.replace_runtime_config(candidate_runtime_config)
+                    adopt_runtime_config()
                     runtime_adopted = True
                 except Exception:
                     logger.exception(

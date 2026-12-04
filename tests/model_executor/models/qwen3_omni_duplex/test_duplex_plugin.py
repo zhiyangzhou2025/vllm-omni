@@ -454,8 +454,8 @@ def test_interleaved_sessions_keep_turn_modalities_and_instructions_separate() -
     assert changed.instructions == "new prompt"
     assert runtime["system_prefix_token_ids"] == [101, 102]
     locked = DuplexSessionConfig(instructions="new prompt")
-    plugin.runtime_config_for_update(locked, {"instructions": None, "duplex_session_key": "key-one"})
-    assert locked.instructions == DEFAULT_INSTRUCTIONS
+    with pytest.raises(DuplexRuntimeConfigError, match="after the first window"):
+        plugin.runtime_config_for_update(locked, {"instructions": None, "duplex_session_key": "key-one"})
     plugin._submitted_prefix[requests[1]] = _DEFAULT_PREFIX
     assert decide(requests[0], ending, ("text",)) is not None
     assert decide(requests[1], speak, ("text", "audio")) is None
@@ -523,18 +523,16 @@ async def test_runtime_config_rejects_reference_audio_and_keeps_a_locked_prompt(
     assert reencoded["instructions"] == "new"
     assert reencoded["system_prefix_token_ids"] == [1, 2, 3]
 
-    # After it is in the KV cache, the new sentence is dropped and modalities stay.
-    plugin._submitted_prefix["req"] = (1, 2, 3)
+    state = plugin.create_session_state()
+    state.context_locked = True
     locked = DuplexSessionConfig(instructions="newer", modalities=["text"])
-    kept = plugin.runtime_config_for_update(locked, {"instructions": "new", "system_prefix_token_ids": [1, 2, 3]})
-    assert locked.instructions == "new"
-    assert locked.modalities == ["text"]
-    assert kept["instructions"] == "new"
-    assert kept["system_prefix_token_ids"] == [1, 2, 3]
+    with pytest.raises(DuplexRuntimeConfigError, match="after the first window"):
+        await plugin.prepare_session_update(
+            locked, reencoded, previous=pending, payload={"instructions": "newer"}, state=state
+        )
 
-    # Resending the sentence in use, or omitting it, is not a change.
-    echo = DuplexSessionConfig(instructions=None, modalities=["audio"])
-    plugin.runtime_config_for_update(echo, {"instructions": "new"})
+    echo = DuplexSessionConfig(instructions="new", modalities=["audio"])
+    await plugin.prepare_session_update(echo, reencoded, previous=pending, payload={}, state=state)
     assert echo.instructions == "new"
     assert echo.modalities == ["audio"]
 
@@ -689,13 +687,70 @@ async def test_explicit_empty_system_items_lock_the_empty_system_block(monkeypat
     assert runtime["system_prefix_token_ids"] == [1, 2, 3, 4]
     assert runtime["system_audio_spans"] == []
     assert not state.system_audio_features
-    assert not plugin.drops_locked_instruction_updates(runtime)
-    with pytest.raises(DuplexRuntimeConfigError, match="instructions cannot replace system_items"):
-        plugin.runtime_config_for_update(DuplexSessionConfig(instructions="new"), runtime)
-    with pytest.raises(DuplexRuntimeConfigError, match="only accepted when opening"):
-        plugin.runtime_config_for_update(DuplexSessionConfig(extra_body={"system_items": []}), runtime)
+    state.context_locked = True
+    for payload in ({"instructions": "new"}, {"extra_body": {"system_items": []}}):
+        with pytest.raises(DuplexRuntimeConfigError, match="after the first window"):
+            await plugin.prepare_session_update(
+                DuplexSessionConfig.from_realtime(payload),
+                runtime,
+                previous=DuplexSessionConfig(),
+                payload=payload,
+                state=state,
+            )
     with pytest.raises(DuplexRuntimeConfigError, match="requires a Voice Reference"):
         plugin.runtime_config_for_update(DuplexSessionConfig(voice="clone"), runtime)
+
+
+@pytest.mark.asyncio
+async def test_system_prompt_update_stages_audio_and_validates_voice(monkeypatch) -> None:
+    from copy import deepcopy
+
+    plugin = Qwen3OmniDuplexPlugin(lambda *_args: None)
+    model = _system_items_model(monkeypatch, plugin)
+    monkeypatch.setattr(plugin, "_encode_system_prefix", lambda *_: (7, 8, 9))
+    monkeypatch.setattr(
+        "vllm.transformers_utils.processor.cached_processor_from_config",
+        lambda _: SimpleNamespace(feature_extractor=WhisperFeatureExtractor(feature_size=128)),
+    )
+    config = DuplexSessionConfig(instructions="original")
+    runtime, state = await plugin.prepare_session(config, model_config=model)
+
+    async def prepare(payload):
+        candidate = deepcopy(config)
+        candidate.apply_realtime_update(payload)
+        updated, install = await plugin.prepare_session_update(
+            candidate, runtime, previous=config, payload=payload, state=state
+        )
+        return candidate, updated, install
+
+    data = _wav_base64(7680)
+    config, runtime, install = await prepare(
+        {
+            "voice": "clone",
+            "extra_body": {
+                "system_items": [
+                    {"type": "input_audio", "input_audio": {"data": data, "format": "wav"}},
+                ]
+            },
+        }
+    )
+    assert not state.system_audio_features
+    assert "system_items" not in config.extra_body
+    assert runtime["system_audio_spans"] == [[3, 9]]
+    assert install is not None
+    install()
+    assert len(state.system_audio_features) == 1
+    with pytest.raises(DuplexRuntimeConfigError, match="requires a Voice Reference"):
+        await prepare({"instructions": DEFAULT_INSTRUCTIONS})
+    assert len(state.system_audio_features) == 1
+
+    _, updated, clear = await prepare({"instructions": DEFAULT_INSTRUCTIONS, "voice": None})
+    assert "system_audio_spans" not in updated
+    assert updated["system_prefix_token_ids"] == [7, 8, 9]
+    assert len(state.system_audio_features) == 1
+    assert clear is not None
+    clear()
+    assert not state.system_audio_features
 
 
 @pytest.mark.asyncio

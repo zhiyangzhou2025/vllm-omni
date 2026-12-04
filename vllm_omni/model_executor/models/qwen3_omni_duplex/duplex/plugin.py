@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -137,7 +137,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         # those windows read this snapshot rather than the attribute below.
         self._speak_turn_modalities: dict[str, tuple[str, ...]] = {}
         # Kept so a session update before the first window can re-encode the prefix.
-        self._instructions_model_config: object | None = None
+        self._instructions_model_config: ModelConfig | None = None
         # The System 2 result each planned append carries, until the stage accepts it.
         self._pending_system2: dict[str, Mapping[str, object]] = {}
         self._tokenizers: dict[str, PreTrainedTokenizerBase] = {}
@@ -238,6 +238,8 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         )
         if system_audio and isinstance(audio_state, Qwen3OmniDuplexSessionState):
             self._pending_system_audio[request_id] = audio_state
+        else:
+            self._pending_system_audio.pop(request_id, None)
         if isinstance(result, Mapping):
             prompt[_SYSTEM2_SUBMITTED_KEY] = result["call_id"]
         self._pending_prefix[request_id] = prefix
@@ -543,22 +545,27 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             raise DuplexRuntimeConfigError(
                 "system_items cannot be combined with instructions", code="invalid_system_items"
             )
+        self._instructions_model_config = model_config
+        self._load_supported_speakers(model_config)
+        runtime, prefix = await self._prepare_system_items(config, model_config=model_config)
+        state = self.create_session_state()
+        state.system_audio_features = prefix.audio
+        return {**runtime, "model_type": PLUGIN_ID, "duplex_session_key": uuid4().hex}, state
+
+    async def _prepare_system_items(
+        self, config: DuplexSessionConfig, *, model_config: ModelConfig | None
+    ) -> tuple[dict[str, object], SystemPrefix]:
         items = await load_system_items(config.extra_body[SYSTEM_ITEMS_KEY], model_config=model_config)
         prefix = await asyncio.to_thread(self._encode_system_items, model_config, items)
-        self._load_supported_speakers(model_config)
         voice = self._resolve_voice(config.voice, system_audio_count=len(prefix.audio))
         config.instructions = None
         config.extra_body.pop(SYSTEM_ITEMS_KEY)
-        state = self.create_session_state()
-        state.system_audio_features = prefix.audio
         return {
-            "model_type": PLUGIN_ID,
             "instructions": None,
             "voice": voice,
             "system_prefix_token_ids": list(prefix.token_ids),
             SYSTEM_AUDIO_SPANS_KEY: [[item.start, item.stop] for item in prefix.audio],
-            "duplex_session_key": uuid4().hex,
-        }, state
+        }, prefix
 
     def _encode_system_items(self, model_config: ModelConfig | None, items: list[SystemItem]) -> SystemPrefix:
         from vllm.transformers_utils.processor import cached_processor_from_config
@@ -608,8 +615,56 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             "duplex_session_key": uuid4().hex,
         }
 
-    def drops_locked_instruction_updates(self, runtime_config: Mapping[str, object] | None = None) -> bool:
-        return runtime_config is None or SYSTEM_AUDIO_SPANS_KEY not in runtime_config
+    async def prepare_session_update(
+        self,
+        config: DuplexSessionConfig,
+        current: Mapping[str, object],
+        *,
+        previous: DuplexSessionConfig,
+        payload: Mapping[str, object],
+        state: DuplexModelSessionState,
+    ) -> tuple[dict[str, object], Callable[[], None] | None]:
+        del previous
+        assert isinstance(state, Qwen3OmniDuplexSessionState)
+        has_items = SYSTEM_ITEMS_KEY in config.extra_body
+        has_list = SYSTEM_AUDIO_SPANS_KEY in current
+        changes_text = "instructions" in payload and (
+            bool(config.instructions)
+            if has_list
+            else _effective_instructions(config.instructions) != _effective_instructions(current.get("instructions"))
+        )
+        if state.context_locked and (has_items or changes_text):
+            raise DuplexRuntimeConfigError(
+                "session.update cannot change the system prompt after the first window is accepted",
+                code="instructions_update_unsupported",
+            )
+        if has_items:
+            if payload.get("instructions"):
+                raise DuplexRuntimeConfigError(
+                    "system_items cannot be combined with instructions", code="invalid_system_items"
+                )
+            patch, prefix = await self._prepare_system_items(config, model_config=self._instructions_model_config)
+            runtime = self.runtime_config_for_update(config, {**current, **patch})
+
+            def install_audio() -> None:
+                state.system_audio_features = prefix.audio
+
+            return runtime, install_audio
+        if has_list and changes_text:
+            runtime = dict(current)
+            runtime.pop(SYSTEM_AUDIO_SPANS_KEY)
+            requested = _effective_instructions(config.instructions)
+            prefix_ids = self._encode_system_prefix(self._instructions_model_config, requested)
+            if prefix_ids is None:
+                raise DuplexRuntimeConfigError("Qwen3-Omni-Duplex Stage 0 cannot encode the system prompt")
+            runtime.update(instructions=requested, system_prefix_token_ids=list(prefix_ids))
+            runtime = self.runtime_config_for_update(config, runtime)
+
+            def clear_audio() -> None:
+                state.system_audio_features = ()
+
+            return runtime, clear_audio
+        return self.runtime_config_for_update(config, current), None
 
     def runtime_config_for_update(
         self,
@@ -636,18 +691,18 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
                 )
             config.instructions = None
         elif requested != current_effective:
-            # The prefix is already in the KV cache. Drop the new sentence and
-            # keep adopting the rest of this update.
             session_key = current.get("duplex_session_key")
             if any(self._request_session_keys.get(request_id) == session_key for request_id in self._submitted_prefix):
-                config.instructions = current_effective
-            else:
-                prefix = self._encode_system_prefix(self._instructions_model_config, requested)
-                if prefix is None:
-                    raise DuplexRuntimeConfigError("Qwen3-Omni-Duplex Stage 0 cannot encode the system prompt")
-                config.instructions = requested
-                updated["instructions"] = requested
-                updated["system_prefix_token_ids"] = list(prefix)
+                raise DuplexRuntimeConfigError(
+                    "session.update cannot change the system prompt after the first window is accepted",
+                    code="instructions_update_unsupported",
+                )
+            prefix = self._encode_system_prefix(self._instructions_model_config, requested)
+            if prefix is None:
+                raise DuplexRuntimeConfigError("Qwen3-Omni-Duplex Stage 0 cannot encode the system prompt")
+            config.instructions = requested
+            updated["instructions"] = requested
+            updated["system_prefix_token_ids"] = list(prefix)
         else:
             config.instructions = current_effective
             if updated.get("instructions") != current_effective:

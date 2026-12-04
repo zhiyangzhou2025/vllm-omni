@@ -574,14 +574,22 @@ class DuplexModelPlugin(ABC):
         runtime = await self.prepare_runtime_config(config, model_config=model_config)
         return runtime, self.create_session_state()
 
-    def drops_locked_instruction_updates(self, runtime_config: Mapping[str, object] | None = None) -> bool:
-        """After the context is locked, drop an instructions change instead of rejecting the update.
-
-        Default models reject the whole ``session.update``. A model that returns
-        True keeps the sentence already in the KV cache and still adopts the
-        other fields.
-        """
-        return False
+    async def prepare_session_update(
+        self,
+        config: DuplexSessionConfig,
+        current: Mapping[str, object],
+        *,
+        previous: DuplexSessionConfig,
+        payload: Mapping[str, object],
+        state: DuplexModelSessionState,
+    ) -> tuple[dict[str, object], Callable[[], None] | None]:
+        """准备候选运行时配置；可选回调仅在采用配置时安装已准备的模型状态。"""
+        if state.context_locked and config.instructions != previous.instructions:
+            raise DuplexRuntimeConfigError(
+                "session.update cannot change instructions after the native duplex context is initialized",
+                code="instructions_update_unsupported",
+            )
+        return self.runtime_config_for_update(config, current), None
 
     @abstractmethod
     def runtime_config_for_update(
