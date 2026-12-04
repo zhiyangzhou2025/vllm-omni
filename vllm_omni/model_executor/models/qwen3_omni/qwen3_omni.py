@@ -1096,6 +1096,11 @@ class Qwen3OmniMoeForConditionalGeneration(
         self.tts_pad_embed = _proj_from_thinker(tts_pad_thinker)
         return self.tts_bos_embed, self.tts_eos_embed, self.tts_pad_embed
 
+    def _talker_prefill_multimodal_mask(
+        self, payload: OmniPayload, prompt_ids_cpu: torch.Tensor | None
+    ) -> torch.Tensor | None:
+        return None
+
     def talker_preprocess_prefill(self, input_ids: torch.Tensor, input_embeds: torch.Tensor, payload: OmniPayload):
         hs: HiddenStates = payload.get("hidden_states", {})
         embed: Embeddings = payload.get("embed", {})
@@ -1172,7 +1177,7 @@ class Qwen3OmniMoeForConditionalGeneration(
         req_input_ids, req_embeds, trailing_text_hidden = self._thinker_to_talker_prefill(
             thinker_embed=thinker_sequence_embeds.to(self._module_device(self.talker)),
             thinker_hidden=thinker_hidden_states.to(self._module_device(self.talker)),
-            multimodal_mask=None,
+            multimodal_mask=self._talker_prefill_multimodal_mask(payload, thinker_chatml_ids_cpu),
             input_ids=ids_chatml.to(self._module_device(self.talker)),
             thinker_result_ids=thinker_sequences.to(self._module_device(self.talker)),
             speaker_id=speaker_id,

@@ -33,7 +33,7 @@ import torch
 from vllm.logger import init_logger
 
 from vllm_omni.inputs.data import OmniTokensPrompt
-from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.talker_row import BOOTSTRAP_ROWS
+from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.talker_row import BOOTSTRAP_ROWS, SYSTEM_AUDIO_SPANS_KEY
 from vllm_omni.model_executor.models.qwen3_omni_duplex.stage0 import (
     AUDIO_WINDOW_PROMPT_TOKENS,
     trimmed_prompt_tokens,
@@ -207,7 +207,11 @@ def thinker2talker(
         state["turn_open"] = not final_window
         meta: dict[str, Any] = {TURN_START_KEY: turn_start, WINDOW_KEY: window_seq}
         duplex = {**duplex, "payload": {"final_window": final_window}}
+        # _duplex_payload 已复制 runtime_config；桥接状态仍保留后续轮首所需的区间。
+        system_audio_spans = duplex["runtime_config"].pop(SYSTEM_AUDIO_SPANS_KEY, None)
         if turn_start:
+            if system_audio_spans:
+                duplex[SYSTEM_AUDIO_SPANS_KEY] = system_audio_spans
             context_t = torch.tensor(context_idx, dtype=torch.long)
             embed = multimodal["embed"]
             buffer: dict[str, Any] = {

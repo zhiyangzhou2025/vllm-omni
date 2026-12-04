@@ -12,10 +12,10 @@ from vllm.v1.request import Request
 
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
 from vllm_omni.engine.duplex.contracts import DuplexFence
+from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.talker_row import audio_row_mask
 from vllm_omni.model_executor.models.qwen3_omni_duplex.qwen3_omni_duplex import (
     Qwen3OmniDuplexForConditionalGeneration,
 )
-from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.talker_row import audio_row_mask
 from vllm_omni.model_executor.models.qwen3_omni_duplex.stage0 import (
     AUDIO_WINDOW_PROMPT_TOKENS,
     TOOL_BLOCK_END,
@@ -269,7 +269,7 @@ def test_thinker2talker_hands_the_talker_only_tokens_from_speak_on(signal: list[
     assert append["hidden_states"]["duplex_talker_append"] == rows[second_start + speak_at :].tolist()
 
 
-def _speak_turn(*, voice: object = "aiden") -> tuple[dict, dict]:
+def _speak_turn(*, voice: object = "aiden", system_audio_spans: list[list[int]] | None = None) -> tuple[dict, dict]:
     """The first and the second window of one speak turn, as the Talker receives them."""
     prefix_len = 9
     first = [DUPLEX_TOKENS.speak, 100, DUPLEX_TOKENS.unit_end]
@@ -280,6 +280,8 @@ def _speak_turn(*, voice: object = "aiden") -> tuple[dict, dict]:
     runtime_config: dict = {"system_prefix_token_ids": list(range(prefix_len))}
     if voice is not None:
         runtime_config["voice"] = voice
+    if system_audio_spans is not None:
+        runtime_config["system_audio_spans"] = system_audio_spans
     context = SimpleNamespace(bridge_states={"duplex": {"runtime_config": runtime_config}})
 
     def forward(token_ids: list[int], n_rows: int) -> dict:
@@ -304,6 +306,19 @@ def test_the_turn_start_window_names_the_session_voice_to_the_talker() -> None:
     assert start["speaker"] == "aiden"
     # A later window decodes from the turn's own context and must not resend it.
     assert "speaker" not in append
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_system_audio_spans_are_sent_only_at_turn_start() -> None:
+    spans = [[2, 4], [6, 7]]
+    start, append = _speak_turn(system_audio_spans=spans)
+
+    assert start["duplex"]["system_audio_spans"] == spans
+    assert start["ids"]["prompt"][:9] == list(range(9))
+    assert "system_audio_spans" not in start["duplex"]["runtime_config"]
+    assert "system_audio_spans" not in append["duplex"]
+    assert "system_audio_spans" not in append["duplex"]["runtime_config"]
 
 
 def test_a_session_that_asked_for_no_voice_sends_none() -> None:

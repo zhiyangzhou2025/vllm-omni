@@ -31,6 +31,7 @@ from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.sampling import (
 )
 from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.talker_row import (
     BOOTSTRAP_ROWS,
+    SYSTEM_AUDIO_SPANS_KEY,
     audio_row_mask,
     frame_budget,
 )
@@ -265,6 +266,18 @@ class Qwen3OmniDuplexForConditionalGeneration(Qwen3OmniMoeForConditionalGenerati
             raise ValueError("Qwen3-Omni-Duplex audio window must encode as one item")
         return encoded[0]
 
+    def _talker_prefill_multimodal_mask(
+        self, payload: Mapping[str, object], prompt_ids_cpu: torch.Tensor | None
+    ) -> torch.Tensor | None:
+        duplex = payload.get("duplex")
+        spans = duplex.get(SYSTEM_AUDIO_SPANS_KEY) if isinstance(duplex, Mapping) else None
+        if not isinstance(spans, (list, tuple)) or not spans or prompt_ids_cpu is None:
+            return None
+        mask = torch.zeros(prompt_ids_cpu.numel(), dtype=torch.bool, device=prompt_ids_cpu.device)
+        for start, stop in spans:
+            mask[start:stop] = True
+        return mask
+
     def _thinker_to_talker_prefill(
         self,
         thinker_embed: torch.Tensor,
@@ -301,9 +314,11 @@ class Qwen3OmniDuplexForConditionalGeneration(Qwen3OmniMoeForConditionalGenerati
         to the decode path, which emits it once the queue runs dry.
         """
 
-        del multimodal_mask  # The parent overwrites this parameter unconditionally.
         prompt_ids = (input_ids_cpu if input_ids_cpu is not None else input_ids).reshape(-1)
         all_ids = (thinker_result_ids_cpu if thinker_result_ids_cpu is not None else thinker_result_ids).reshape(-1)
+        acoustic_rows = audio_row_mask(prompt_ids)
+        if multimodal_mask is not None:
+            acoustic_rows |= multimodal_mask.to(acoustic_rows.device)
 
         tts_bos_embed, _tts_eos_embed, tts_pad_embed = self._get_tts_embed(
             thinker_embed, tts_bos_thinker, tts_eos_thinker, tts_pad_thinker
@@ -311,7 +326,7 @@ class Qwen3OmniDuplexForConditionalGeneration(Qwen3OmniMoeForConditionalGenerati
         context = self._get_talker_user_parts(
             0,
             int(prompt_ids.shape[0]),
-            audio_row_mask(prompt_ids),
+            acoustic_rows,
             thinker_hidden,
             thinker_embed,
         )

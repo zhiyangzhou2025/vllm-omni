@@ -58,6 +58,9 @@ class FrameBudget:
     """Whether the window may sample ``codec_eos`` and end the turn."""
 
 
+SYSTEM_AUDIO_SPANS_KEY = "system_audio_spans"
+
+
 def audio_row_mask(input_ids: torch.Tensor) -> torch.Tensor:
     """Mark the rows of a Thinker prompt that carry acoustic content.
 

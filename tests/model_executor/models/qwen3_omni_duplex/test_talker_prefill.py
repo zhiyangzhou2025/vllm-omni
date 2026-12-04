@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm_omni.engine.serialization import deserialize_additional_information, serialize_additional_information
 from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.talker_row import BOOTSTRAP_ROWS
 from vllm_omni.model_executor.models.qwen3_omni_duplex.qwen3_omni_duplex import (
     Qwen3OmniDuplexForConditionalGeneration,
@@ -195,9 +196,16 @@ def test_a_window_the_thinker_will_follow_does_not_end_the_turn_text() -> None:
     assert not bool((trailing == TTS_EOS).any())
 
 
-def _turn_start(stage: _Talker, speaker: object = None) -> torch.Tensor:
+def _turn_start(
+    stage: _Talker,
+    speaker: object = None,
+    *,
+    system_prefix: list[int] | None = None,
+    system_audio_spans: list[list[int]] | None = None,
+) -> torch.Tensor:
     """One turn-start payload, driven through the parent's prefill."""
-    all_ids = [*PROMPT, *SPOKEN]
+    prompt = PROMPT if system_prefix is None else [*system_prefix, *PROMPT[len(PREFIX) :]]
+    all_ids = [*prompt, *SPOKEN]
     # The payload drops the Thinker's terminal stop row, as in ``_prefill``.
     embed, hidden = _thinker_rows(len(all_ids) - 1)
     payload: dict[str, object] = {
@@ -210,17 +218,32 @@ def _turn_start(stage: _Talker, speaker: object = None) -> torch.Tensor:
         },
         "ids": {
             "all": torch.tensor(all_ids, dtype=torch.long),
-            "prompt": torch.tensor([PROMPT], dtype=torch.long),
+            "prompt": torch.tensor([prompt], dtype=torch.long),
         },
         "meta": {},
     }
     if speaker is not None:
         payload["speaker"] = speaker
-    span = len(PROMPT) + BOOTSTRAP_ROWS
+    if system_audio_spans is not None:
+        payload["duplex"] = {"system_audio_spans": system_audio_spans}
+        payload = deserialize_additional_information(serialize_additional_information(payload))
+    span = len(prompt) + BOOTSTRAP_ROWS
     _, embeds, _ = stage.talker_preprocess_prefill(
         torch.zeros(span, dtype=torch.long), torch.zeros(span, TALKER_HIDDEN), payload
     )
     return embeds
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_system_audio_payload_projects_only_acoustic_content_from_hidden() -> None:
+    system_prefix = [*PREFIX, 151669, 151646, 151646, 151670, 99, 151669, 151646, 151670]
+    embeds = _turn_start(_Talker(), system_prefix=system_prefix, system_audio_spans=[[3, 5], [8, 9]])
+
+    context = embeds[:-BOOTSTRAP_ROWS]
+    window_rows = [row + len(system_prefix) - len(PREFIX) for row in ACOUSTIC_ROWS]
+    assert torch.nonzero(context[:, 1] == 1.0).flatten().tolist() == [3, 4, 8, *window_rows]
+    assert context[:, 0].tolist() == list(range(len(context)))
 
 
 def test_the_turn_start_payload_names_the_voice_to_the_speaker_row() -> None:
