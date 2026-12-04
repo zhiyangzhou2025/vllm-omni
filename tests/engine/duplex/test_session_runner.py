@@ -2430,8 +2430,18 @@ async def test_session_update_rejects_instruction_changes_after_the_context_is_l
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("prompt_patch", [{"instructions": "later"}, {"extra_body": {"system_items": []}}])
-async def test_qwen_system_prompt_change_after_first_window_rejects_the_whole_update(monkeypatch, prompt_patch) -> None:
+@pytest.mark.parametrize(
+    "prompt_patch",
+    [
+        {"instructions": "later"},
+        {"instructions": "before"},
+        {"instructions": ""},
+        {"instructions": None},
+        {"extra_body": {"system_items": []}},
+    ],
+    ids=["changed-text", "same-text", "empty-text", "null-text", "system-items"],
+)
+async def test_qwen_system_prompt_field_after_first_window_rejects_the_whole_update(monkeypatch, prompt_patch) -> None:
     from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.plugin import Qwen3OmniDuplexPlugin
 
     plugin = Qwen3OmniDuplexPlugin(_fake_encode_audio)

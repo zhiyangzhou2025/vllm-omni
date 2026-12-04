@@ -627,15 +627,10 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         del previous
         assert isinstance(state, Qwen3OmniDuplexSessionState)
         has_items = SYSTEM_ITEMS_KEY in config.extra_body
-        has_list = SYSTEM_AUDIO_SPANS_KEY in current
-        changes_text = "instructions" in payload and (
-            bool(config.instructions)
-            if has_list
-            else _effective_instructions(config.instructions) != _effective_instructions(current.get("instructions"))
-        )
-        if state.context_locked and (has_items or changes_text):
+        has_instructions = "instructions" in payload
+        if state.context_locked and (has_items or has_instructions):
             raise DuplexRuntimeConfigError(
-                "session.update cannot change the system prompt after the first window is accepted",
+                "session.update cannot include instructions or system_items after the first window is accepted",
                 code="instructions_update_unsupported",
             )
         if has_items:
@@ -650,7 +645,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
                 state.system_audio_features = prefix.audio
 
             return runtime, install_audio
-        if has_list and changes_text:
+        if SYSTEM_AUDIO_SPANS_KEY in current and has_instructions and config.instructions:
             runtime = dict(current)
             runtime.pop(SYSTEM_AUDIO_SPANS_KEY)
             requested = _effective_instructions(config.instructions)
