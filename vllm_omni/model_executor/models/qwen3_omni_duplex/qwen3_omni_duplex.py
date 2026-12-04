@@ -185,7 +185,7 @@ class Qwen3OmniDuplexForConditionalGeneration(Qwen3OmniMoeForConditionalGenerati
         input_embeds: torch.Tensor | None = None,
         **info: object,
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, object]]:
-        """Replace one scheduled prefill span with the exact audio window."""
+        """将系统音频和实时窗口写入当前调度片段。"""
 
         duplex = info.get("duplex")
         if not isinstance(duplex, Mapping) or duplex.get("data_plane") is not True:
@@ -200,28 +200,48 @@ class Qwen3OmniDuplexForConditionalGeneration(Qwen3OmniMoeForConditionalGenerati
         if prompt_len is not None and token_offset >= prompt_len:
             embeds = input_embeds if input_embeds is not None else self.embed_input_ids(input_ids)
             return input_ids, embeds, {}
-        window_start = _window_start(prompt_len, token_offset, span_length)
-        if window_start is None:
-            embeds = input_embeds if input_embeds is not None else self.embed_input_ids(input_ids)
+        span_end = token_offset + span_length
+        system_audio = duplex.get("system_audio_features", ())
+        overlaps = [item for item in system_audio if item[0] < span_end and token_offset < item[1]]
+        window = _window_overlap(prompt_len, token_offset, span_length)
+        embeds = input_embeds if input_embeds is not None else self.embed_input_ids(input_ids)
+        if window is None and not overlaps:
             return input_ids, embeds, {}
 
-        window = audio_window_from_duplex(
+        if input_embeds is not None:
+            embeds = embeds.clone() if int(embeds.shape[0]) == span_length else self.embed_input_ids(input_ids)
+        updates: dict[str, object] = {}
+        cache_key = "_duplex_partial_system_audio"
+        cached = info.get(cache_key)
+        if cached is not None and overlaps:
+            updates[cache_key] = None
+        for start, stop, features, feature_length in overlaps:
+            if isinstance(cached, tuple) and cached[0] == start:
+                encoded = cached[1]
+            else:
+                encoded = self._encode_audio_features(features, feature_length)
+            if encoded.shape != (stop - start, embeds.shape[-1]):
+                raise ValueError("Qwen3-Omni-Duplex system audio does not match its reserved embedding rows")
+            left, right = max(start, token_offset), min(stop, span_end)
+            embeds[left - token_offset : right - token_offset] = encoded[left - start : right - start]
+            if stop > span_end:
+                # 只有跨越本片段末尾的音频需要在该请求的 worker buffer 中暂存。
+                updates[cache_key] = (start, encoded.detach())
+
+        if window is None:
+            return input_ids, embeds, updates
+        destination, source = window
+        audio = audio_window_from_duplex(
             duplex,
             embed_tokens=self._embed_boundary_tokens,
             extract_features=self._extract_audio_features,
             encode_audio=self._encode_audio_features,
             device=input_ids.device,
         )
-        # Tokens before the window are the system prefix or the previous
-        # window's <|unit_end|>. They keep their own embeddings.
-        if input_embeds is not None and int(input_embeds.shape[0]) == span_length:
-            embeds = input_embeds.clone()
-        else:
-            embeds = self.embed_input_ids(input_ids)
         ids = input_ids.clone()
-        ids[window_start:] = window.input_ids
-        embeds[window_start:] = window.embeddings.to(dtype=embeds.dtype)
-        return ids, embeds, {}
+        ids[destination] = audio.input_ids[source]
+        embeds[destination] = audio.embeddings[source]
+        return ids, embeds, updates
 
     def _embed_boundary_tokens(self, token_ids: torch.Tensor) -> torch.Tensor:
         return self.thinker.embed_input_ids(token_ids)
@@ -748,20 +768,15 @@ def _optional_int(primary: object, fallback: object) -> int | None:
         return None
 
 
-def _window_start(prompt_len: int | None, token_offset: int, span_length: int) -> int | None:
-    """Locate the audio window inside one scheduled prefill span.
-
-    The window is the last nine tokens of the append. Anything before it is the
-    system prefix or the previous window's ``<|unit_end|>``, and a span that
-    ends before the window belongs entirely to those.
-    """
-
+def _window_overlap(prompt_len: int | None, token_offset: int, span_length: int) -> tuple[slice, slice] | None:
     if prompt_len is None:
-        return 0 if span_length == AUDIO_WINDOW_PROMPT_TOKENS else None
-    window_abs_start = prompt_len - AUDIO_WINDOW_PROMPT_TOKENS
-    if token_offset > window_abs_start or token_offset + span_length < prompt_len:
+        return (slice(None), slice(None)) if span_length == AUDIO_WINDOW_PROMPT_TOKENS else None
+    window_start = prompt_len - AUDIO_WINDOW_PROMPT_TOKENS
+    left = max(token_offset, window_start)
+    right = min(token_offset + span_length, prompt_len)
+    if left >= right:
         return None
-    return window_abs_start - token_offset
+    return slice(left - token_offset, right - token_offset), slice(left - window_start, right - window_start)
 
 
 def _mask_illegal_logits(row_logits: torch.Tensor, window: object) -> None:
