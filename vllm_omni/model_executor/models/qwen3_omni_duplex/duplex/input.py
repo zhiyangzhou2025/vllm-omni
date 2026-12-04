@@ -4,12 +4,112 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import TypeAlias
+from urllib.parse import urlsplit
 
+import numpy as np
 import pybase64 as base64
+from numpy.typing import NDArray
+from vllm import envs
+from vllm.multimodal.media import MediaConnector
+from vllm.multimodal.media.audio import AudioMediaIO
 
-from vllm_omni.engine.duplex.plugin import PcmAppendBuffer, PcmAppendReservation
-from vllm_omni.model_executor.models.qwen3_omni_duplex.stage0 import INPUT_SAMPLES_PER_UNIT
+from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError, PcmAppendBuffer, PcmAppendReservation
+from vllm_omni.model_executor.models.qwen3_omni_duplex.stage0 import INPUT_SAMPLE_RATE_HZ, INPUT_SAMPLES_PER_UNIT
+
+SYSTEM_ITEMS_KEY = "system_items"
+_MAX_SYSTEM_ITEMS = 16
+_MAX_SYSTEM_INPUT_CHARS = 8 * 1024 * 1024
+_MAX_SYSTEM_AUDIO_SAMPLES = 30 * INPUT_SAMPLE_RATE_HZ
+SystemItem: TypeAlias = str | NDArray[np.float32]
+
+
+def _system_item_error(message: str, index: int | None = None) -> DuplexRuntimeConfigError:
+    field = SYSTEM_ITEMS_KEY if index is None else f"{SYSTEM_ITEMS_KEY}[{index}]"
+    return DuplexRuntimeConfigError(f"{field}: {message}", code="invalid_system_items")
+
+
+async def load_system_items(raw: object, *, model_config: object) -> list[SystemItem]:
+    if not isinstance(raw, list) or len(raw) > _MAX_SYSTEM_ITEMS:
+        raise _system_item_error(f"expected a list of at most {_MAX_SYSTEM_ITEMS} items")
+    sources: list[tuple[str, str, str]] = []
+    for index, part in enumerate(raw):
+        if not isinstance(part, Mapping):
+            raise _system_item_error("expected a content item", index)
+        kind = part.get("type")
+        if kind == "text" and isinstance(text := part.get("text"), str):
+            sources.append(("text", text, ""))
+        elif kind == "input_audio" and isinstance(audio := part.get("input_audio"), Mapping):
+            data, fmt = audio.get("data"), audio.get("format")
+            if not isinstance(data, str) or not data or not isinstance(fmt, str) or fmt not in ("wav", "mp3"):
+                raise _system_item_error("input_audio needs base64 data and format wav or mp3", index)
+            sources.append(("inline", data, fmt))
+        elif kind == "audio_url" and isinstance(audio := part.get("audio_url"), Mapping):
+            url = audio.get("url")
+            if not isinstance(url, str) or not url:
+                raise _system_item_error("audio_url needs a data or HTTP(S) URL", index)
+            sources.append(("url", url, ""))
+        else:
+            raise _system_item_error("expected text, input_audio or audio_url", index)
+    if sum(len(value) for _, value, _ in sources) > _MAX_SYSTEM_INPUT_CHARS:
+        raise _system_item_error("combined input exceeds 8 Mi characters")
+
+    domains = getattr(model_config, "allowed_media_domains", None)
+    media_io_kwargs = getattr(model_config, "media_io_kwargs", None) or {}
+    connector = MediaConnector(allowed_media_domains=domains, media_io_kwargs=media_io_kwargs)
+    audio_io = AudioMediaIO(**media_io_kwargs.get("audio", {}))
+    items: list[SystemItem] = []
+    remaining = _MAX_SYSTEM_AUDIO_SAMPLES
+    for index, (kind, value, fmt) in enumerate(sources):
+        if kind == "text":
+            items.append(value)
+            continue
+        if kind == "url":
+            try:
+                scheme = urlsplit(value).scheme
+            except ValueError:
+                raise _system_item_error("invalid audio URL", index) from None
+            if scheme not in {"data", "https", "http"}:
+                raise _system_item_error("audio_url needs a data or HTTP(S) URL", index)
+            if scheme != "data" and (not domains or envs.VLLM_MEDIA_URL_ALLOW_REDIRECTS):
+                raise _system_item_error("remote audio requires allowed_media_domains and disabled redirects", index)
+        try:
+            if kind == "inline":
+                waveform, rate = await asyncio.to_thread(audio_io.load_base64, f"audio/{fmt}", value)
+            else:
+                waveform, rate = await connector.fetch_audio_async(value)
+        except Exception:
+            # 上游异常可能包含调用方的完整 URL 或音频数据。
+            raise _system_item_error("unable to load audio", index) from None
+        waveform = await asyncio.to_thread(_normalize_system_audio, waveform, rate, remaining, index)
+        remaining -= waveform.size
+        items.append(waveform)
+    return items
+
+
+def _normalize_system_audio(
+    waveform: NDArray[np.float32], rate: int | float, remaining: int, index: int
+) -> NDArray[np.float32]:
+    waveform = np.asarray(waveform, dtype=np.float32)
+    if waveform.ndim != 1 or not waveform.size or not np.isfinite(waveform).all():
+        raise _system_item_error("expected nonempty, finite mono audio", index)
+    if not np.isfinite(rate) or not 1 <= rate <= 192_000 or int(rate) != rate:
+        raise _system_item_error("invalid audio sample rate (expected 1–192000 Hz)", index)
+    rate = int(rate)
+    if waveform.size * INPUT_SAMPLE_RATE_HZ > remaining * rate:
+        raise _system_item_error("combined audio exceeds 30 seconds", index)
+    if rate != INPUT_SAMPLE_RATE_HZ:
+        from scipy.signal import resample_poly
+
+        # 多相滤波器的系数数量只随约分后的最大速率增长。
+        waveform = resample_poly(waveform, INPUT_SAMPLE_RATE_HZ, rate)
+    if waveform.size > remaining:
+        raise _system_item_error("combined audio exceeds 30 seconds", index)
+    return waveform
+
 
 _BYTES_PER_SAMPLE = 4
 WINDOW_BYTES = INPUT_SAMPLES_PER_UNIT * _BYTES_PER_SAMPLE

@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Contract tests for the Qwen3-Omni-Duplex Stage 0 duplex plugin."""
 
+import asyncio
+import io
+import wave
 from types import SimpleNamespace
 
 import numpy as np
@@ -16,6 +19,7 @@ from vllm_omni.engine.duplex.plugin import (
     load_duplex_plugin,
     validate_duplex_plugin_sampling,
 )
+from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.input import load_system_items
 from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.plugin import (
     DEFAULT_INSTRUCTIONS,
     INPUT_SAMPLE_RATE_HZ,
@@ -42,6 +46,83 @@ _PLUGIN_PATH = "vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.plugin.
 # ``<|im_start|>system\nStreaming Omni Conversation.<|im_end|>\n``, encoded by the
 # checkpoint tokenizer. Tests pass it in; encoding itself needs the checkpoint.
 _DEFAULT_PREFIX = (151644, 8948, 198, 76509, 85225, 50830, 13, 151645, 198)
+
+
+def _wav_base64(samples: int, *, value: int = 8192, rate: int = INPUT_SAMPLE_RATE_HZ) -> str:
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(rate)
+        wav.writeframes(np.full(samples, value, dtype="<i2").tobytes())
+    return base64.b64encode(buffer.getvalue()).decode()
+
+
+def test_system_items_load_audio_in_order() -> None:
+    data = _wav_base64(320)
+    items = asyncio.run(
+        load_system_items(
+            [
+                {"type": "text", "text": "literal <audio>"},
+                {"type": "input_audio", "input_audio": {"data": data, "format": "wav"}},
+                {"type": "text", "text": "between"},
+                {"type": "audio_url", "audio_url": {"url": f"data:audio/wav;base64,{_wav_base64(640, value=-8192)}"}},
+            ],
+            model_config=SimpleNamespace(),
+        )
+    )
+
+    assert len(items) == 4
+    assert items[0] == "literal <audio>"
+    assert items[2] == "between"
+    np.testing.assert_array_equal(items[1], np.full(320, 0.25, dtype=np.float32))
+    np.testing.assert_array_equal(items[3], np.full(640, -0.25, dtype=np.float32))
+
+
+def test_system_items_resample_to_16khz() -> None:
+    data = _wav_base64(441, rate=22_050)
+    [audio] = asyncio.run(
+        load_system_items(
+            [{"type": "input_audio", "input_audio": {"data": data, "format": "wav"}}],
+            model_config=SimpleNamespace(),
+        )
+    )
+    assert audio.shape == (320,)
+    assert audio.dtype == np.float32
+    np.testing.assert_allclose(audio[30:-30], 0.25, atol=1e-3)
+
+
+def test_system_items_reject_invalid_audio_without_echo() -> None:
+    data = "invalid-audio-payload"
+    with pytest.raises(DuplexRuntimeConfigError, match=r"system_items\[0\]: unable to load audio") as exc:
+        asyncio.run(
+            load_system_items(
+                [{"type": "input_audio", "input_audio": {"data": data, "format": "wav"}}],
+                model_config=SimpleNamespace(),
+            )
+        )
+    assert exc.value.code == "invalid_system_items"
+    assert data not in str(exc.value)
+
+
+def test_system_items_limit_combined_audio_duration() -> None:
+    part = {"type": "input_audio", "input_audio": {"data": _wav_base64(16 * INPUT_SAMPLE_RATE_HZ), "format": "wav"}}
+    with pytest.raises(DuplexRuntimeConfigError, match=r"system_items\[1\]: combined audio exceeds 30 seconds"):
+        asyncio.run(load_system_items([part, part], model_config=SimpleNamespace()))
+
+
+@pytest.mark.parametrize(
+    ("url", "message"),
+    [
+        ("file:///not-used.wav", r"needs a data or HTTP\(S\) URL"),
+        ("https://example.invalid/not-used.wav", "remote audio requires allowed_media_domains and disabled redirects"),
+    ],
+)
+def test_system_items_enforce_audio_url_policy(url: str, message: str) -> None:
+    with pytest.raises(DuplexRuntimeConfigError, match=message):
+        asyncio.run(
+            load_system_items([{"type": "audio_url", "audio_url": {"url": url}}], model_config=SimpleNamespace())
+        )
 
 
 def _pcm(samples: int) -> dict[str, object]:
