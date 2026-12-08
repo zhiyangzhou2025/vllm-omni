@@ -47,6 +47,44 @@ def test_control_step_can_only_sample_listen_or_speak() -> None:
     assert torch.isneginf(logits[0, DUPLEX_TOKENS.listen - 1])
 
 
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_control_logit_bias_reaches_sampler_and_expires_with_window() -> None:
+    stage = _Stage()
+    row = _row("req")
+    row.payload = {"control_logit_bias": {"speak": 2.0, "listen": -1.0, "launch": 3.0, "cancel": -4.0}}
+
+    def logits_for(row: SimpleNamespace) -> torch.Tensor:
+        logits = torch.full((1, DUPLEX_TOKENS.non_idle + 1), 5.0)
+        stage.prepare_duplex_sampling(logits, None, (row,))
+        return logits
+
+    logits = logits_for(row)
+    assert logits[0, DUPLEX_TOKENS.speak] == 7.0
+    assert logits[0, DUPLEX_TOKENS.listen] == 4.0
+    assert torch.isneginf(logits[0, DUPLEX_TOKENS.launch])
+    assert stage.sample(logits, _metadata("req")).sampled_token_ids.item() == DUPLEX_TOKENS.speak
+    row.payload = {"control_logit_bias": {}}
+    logits = logits_for(row)
+    assert logits[0, DUPLEX_TOKENS.launch] == 8.0
+    assert torch.isneginf(logits[0, DUPLEX_TOKENS.cancel])
+    assert logits[0, 100] == 5.0
+    assert logits_for(_row("other"))[0, DUPLEX_TOKENS.speak] == 5.0
+    window = stage._stage0_windows.window_for("req")
+    window.observe(DUPLEX_TOKENS.launch)
+    window.observe(DUPLEX_TOKENS.unit_end)
+    assert logits_for(row)[0, DUPLEX_TOKENS.speak] == 5.0
+    stage._stage0_windows.window_for("req").observe(DUPLEX_TOKENS.speak)
+    logits = logits_for(row)
+    assert logits[0, DUPLEX_TOKENS.cancel] == 5.0
+    assert torch.isneginf(logits[0, DUPLEX_TOKENS.launch])
+    stage._stage0_windows.window_for("req").observe(DUPLEX_TOKENS.unit_end)
+    row.payload = {"control_logit_bias": {"cancel": -4.0}}
+    logits_for(row)
+    stage._stage0_windows.window_for("req").observe(DUPLEX_TOKENS.speak)
+    assert logits_for(row)[0, DUPLEX_TOKENS.cancel] == 1.0
+
+
 def test_listen_forces_unit_end_before_the_window_closes() -> None:
     stage = _Stage()
     logits = torch.full((1, DUPLEX_TOKENS.non_idle + 1), float("-inf"))

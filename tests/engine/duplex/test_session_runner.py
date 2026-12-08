@@ -2467,6 +2467,47 @@ async def test_qwen_system_prompt_field_after_first_window_rejects_the_whole_upd
         await close_harness(h)
 
 
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.asyncio
+async def test_qwen_control_logit_bias_session_updates_snapshot_each_append(monkeypatch) -> None:
+    from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.plugin import Qwen3OmniDuplexPlugin
+
+    key = "control_logit_bias"
+    plugin = Qwen3OmniDuplexPlugin(_fake_encode_audio)
+    monkeypatch.setattr(plugin, "_encode_system_prefix", lambda _, instructions: (len(instructions),))
+    h = await open_harness(plugin=plugin, stage_count=3)
+
+    async def update(bias: object):
+        return await h.run(commands.UpdateSession(patch={"extra_body": {key: bias}}, event_id="evt-bias"))
+
+    try:
+        original = {"speak": 1}
+        temporary = {"listen": 4, "launch": -2, "cancel": 3}
+        assert types(await update(original)) == ["session.updated"]
+        await h.run(append_audio(7680))
+        assert h.runner.model_state.context_locked
+        assert types(await update(temporary)) == ["session.updated"]
+        previous_temperature = h.session.config.temperature
+        events = await h.run(commands.UpdateSession(patch={"extra_body": {key: {"cancel": True}}, "temperature": 0.3}))
+        assert types(events) == ["error"]
+        assert events[0].code == "invalid_control_logit_bias"
+        assert h.session.config.temperature == previous_temperature
+        await h.run(append_audio(7680))
+        assert types(await h.run(commands.UpdateSession(patch={"temperature": 0.3}))) == ["session.updated"]
+        await h.run(append_audio(7680))
+        assert types(await update(original)) == ["session.updated"]
+        await h.run(append_audio(7680))
+        assert types(await update({})) == ["session.updated"]
+        await h.run(append_audio(7680))
+        assert len({item.context.request_id for item in h.port.submissions}) == 1
+        assert [
+            item.prompt["model_intermediate_buffer"]["duplex"]["payload"].get(key) for item in h.port.submissions
+        ] == [original, temporary, temporary, original, None]
+    finally:
+        await close_harness(h)
+
+
 @pytest.mark.asyncio
 async def test_uncaught_session_update_error_names_that_update(monkeypatch: pytest.MonkeyPatch) -> None:
     """A failure outside the handled update branches still answers that command.

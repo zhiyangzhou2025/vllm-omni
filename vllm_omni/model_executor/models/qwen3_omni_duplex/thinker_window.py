@@ -93,6 +93,7 @@ class ThinkerWindowState:
         self,
         logits: Mapping[int, float],
         *,
+        speak_bias: float = 0.0,
         listen_bias: float = 0.0,
         launch_bias: float = 0.0,
         cancel_bias: float = 0.0,
@@ -112,6 +113,8 @@ class ThinkerWindowState:
             return self._mask(values, allowed={self.tokens.asr_eos})
         if self.phase == "control":
             result = self._force_pair(values, self.tokens.listen, self.tokens.speak)
+            if speak_bias:
+                result[self.tokens.speak] += speak_bias
             if listen_bias:
                 result[self.tokens.listen] += listen_bias
             return result

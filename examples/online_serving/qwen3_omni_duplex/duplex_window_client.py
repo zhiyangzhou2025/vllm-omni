@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Drive the three-stage Qwen3-Omni-Duplex service one audio window at a time.
+r"""Drive the three-stage Qwen3-Omni-Duplex service one audio window at a time.
 
 Thinker (Stage 0) decides listen/speak per 0.48-second window and streams the
 text. Talker (Stage 1) and Code2Wav (Stage 2) turn every speak window into
@@ -38,6 +38,13 @@ A scripted ``session.update`` exercises the modalities and instructions rules.
 For example, turn speech off from window 6 on::
 
     ... --update-at 6 --update-json '{"modalities": ["text"]}'
+
+Use repeatable paired flags to set decision biases before window 0 and restore
+zero after four windows. Each update waits for ``session.updated`` before the
+next append. To restore a nonzero configuration, send that mapping instead::
+
+    ... --update-at -1 --update-json '{"extra_body":{"control_logit_bias":{"speak":2,"listen":-1,"launch":0.5,"cancel":-0.5}}}' \
+        --update-at 3 --update-json '{"extra_body":{"control_logit_bias":{}}}'
 """
 
 from __future__ import annotations
@@ -350,9 +357,16 @@ def write_audio(out_dir: Path, events: list[dict]) -> list[str]:
 
 async def run(args: argparse.Namespace) -> int:
     windows = load_windows(Path(args.wav))
-    update = json.loads(args.update_json) if args.update_json else None
-    if (update is None) != (args.update_at is None):
+    if len(args.update_at) != len(args.update_json):
         raise SystemExit("--update-at and --update-json go together")
+    updates = {}
+    for index, body in zip(args.update_at, args.update_json, strict=True):
+        if index in updates or not -1 <= index < len(windows):
+            raise SystemExit(f"invalid or repeated update index: {index}")
+        patch = json.loads(body)
+        if not isinstance(patch, dict):
+            raise SystemExit("--update-json must be a JSON object")
+        updates[index] = patch
     print(
         f"wav={args.wav}\n"
         f"windows={len(windows)} samples_each={INPUT_SAMPLES_PER_UNIT} "
@@ -394,10 +408,40 @@ async def run(args: argparse.Namespace) -> int:
             item = {"type": "function_call_output", "call_id": call_id, "output": output}
             await client.send({"type": "conversation.item.create", "item": item})
 
+        pending_update: tuple[str, asyncio.Future[dict]] | None = None
+
+        async def apply_update(index: int) -> None:
+            nonlocal pending_update
+            patch = updates.get(index)
+            if patch is None:
+                return
+            event_id = f"evt_window_update_{index}"
+            reply = asyncio.get_running_loop().create_future()
+            pending_update = (event_id, reply)
+            try:
+                await client.send({"type": "session.update", "event_id": event_id, "session": patch})
+                event = await asyncio.wait_for(reply, timeout=30)
+                if event["type"] == "error":
+                    raise SystemExit(f"session.update at {index} rejected: {event['error']}")
+                print(f"update after window {index}: session.updated", flush=True)
+            finally:
+                pending_update = None
+
         async def collect() -> None:
             async for event in client.events():
                 arrivals.append(time.monotonic() - started)
                 events.append(event.raw)
+                if pending_update is not None:
+                    event_id, reply = pending_update
+                    raw = event.raw
+                    error = raw.get("error")
+                    if not reply.done() and (
+                        raw.get("type") == "session.updated"
+                        or (
+                            raw.get("type") == "error" and isinstance(error, dict) and error.get("event_id") == event_id
+                        )
+                    ):
+                        reply.set_result(raw)
                 call = function_call(event.raw)
                 if call is not None:
                     if call.get("name") == "system2_cancel":
@@ -422,6 +466,7 @@ async def run(args: argparse.Namespace) -> int:
                     print(f"    {time.monotonic() - started:7.2f}s {json.dumps(raw, ensure_ascii=False)}")
 
         collector = asyncio.create_task(collect())
+        await apply_update(-1)
         for index, window in enumerate(windows):
             current_window = index
             mark = len(events)
@@ -429,9 +474,7 @@ async def run(args: argparse.Namespace) -> int:
                 due.remove(entry)
                 await answer(entry[1], entry[2])
             await client.append_audio(window.astype("<f4").tobytes())
-            if index == args.update_at:
-                # The reply lands in this window's slot as session.updated or error.
-                await client.send({"type": "session.update", "session": update})
+            await apply_update(index)
             if args.pace > 0:
                 await asyncio.sleep(args.pace)
             print(
@@ -498,9 +541,15 @@ def main() -> int:
         "--voice", default=None, help="speaker for every turn; unset uses the checkpoint's default voice"
     )
     parser.add_argument(
-        "--update-at", type=int, default=None, help="window index after whose append to send --update-json"
+        "--update-at",
+        type=int,
+        action="append",
+        default=[],
+        help="repeatable; after this window (-1: before the first)",
     )
-    parser.add_argument("--update-json", default=None, help='session.update body, e.g. \'{"modalities": ["text"]}\'')
+    parser.add_argument(
+        "--update-json", action="append", default=[], help="repeatable session.update body, paired with --update-at"
+    )
     parser.add_argument("--out-dir", default=None, help="write turn<N>.wav per turn and session.wav here")
     parser.add_argument("--jsonl", default=None, help="write every received event to this file")
     parser.add_argument("--verbose", action="store_true", help="print every event as it arrives")

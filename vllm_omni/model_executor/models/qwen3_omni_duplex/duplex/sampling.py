@@ -9,7 +9,7 @@ finished chunk and the worker has no channel back to the engine.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from vllm_omni.model_executor.models.qwen3_omni_duplex.thinker_window import (
     ThinkerProtocolError,
@@ -30,10 +30,20 @@ MAX_GENERATED_TOKENS_PER_WINDOW = 16
 MAX_TEXT_TOKENS_PER_WINDOW = 8
 
 
+CONTROL_LOGIT_BIAS_KEY = "control_logit_bias"
+
+
 class Stage0Window:
     """One request's window, from its first sampled token to ``<|unit_end|>``."""
 
-    def __init__(self, user_signal: UserSignalMode, *, active_generation: bool = False) -> None:
+    def __init__(
+        self,
+        user_signal: UserSignalMode,
+        *,
+        active_generation: bool = False,
+        control_logit_bias: Mapping[str, float] | None = None,
+    ) -> None:
+        self._bias = dict(control_logit_bias or {})
         self.state = ThinkerWindowState(
             tokens=DUPLEX_TOKENS,
             user_signal=user_signal,
@@ -44,7 +54,13 @@ class Stage0Window:
         self.closed = False
 
     def constrain(self, logits: dict[int, float]) -> dict[int, float]:
-        return self.state.control_logits(logits)
+        return self.state.control_logits(
+            logits,
+            speak_bias=self._bias.get("speak", 0.0),
+            listen_bias=self._bias.get("listen", 0.0),
+            launch_bias=self._bias.get("launch", 0.0),
+            cancel_bias=self._bias.get("cancel", 0.0),
+        )
 
     def observe(self, token_id: int) -> None:
         """Accept one sampled token and record whether it closed the window."""
@@ -65,7 +81,13 @@ class Stage0Windows:
         self._windows: dict[str, Stage0Window] = {}
         self._active: dict[str, bool] = {}
 
-    def window_for(self, request_id: str, *, system2_result: str | None = None) -> Stage0Window:
+    def window_for(
+        self,
+        request_id: str,
+        *,
+        system2_result: str | None = None,
+        control_logit_bias: Mapping[str, float] | None = None,
+    ) -> Stage0Window:
         window = self._windows.get(request_id)
         if window is None or window.closed:
             active = self._active.get(request_id, False)
@@ -78,7 +100,7 @@ class Stage0Windows:
             if system2_result == "final":
                 active = False
             self._active[request_id] = active
-            window = Stage0Window(self._user_signal, active_generation=active)
+            window = Stage0Window(self._user_signal, active_generation=active, control_logit_bias=control_logit_bias)
             self._windows[request_id] = window
         return window
 

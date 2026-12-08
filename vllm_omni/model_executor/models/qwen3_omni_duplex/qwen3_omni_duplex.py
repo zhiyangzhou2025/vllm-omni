@@ -26,6 +26,7 @@ from vllm_omni.model_executor.models.qwen3_omni_duplex.audio_window import (
     extract_audio_features,
 )
 from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.sampling import (
+    CONTROL_LOGIT_BIAS_KEY,
     Stage0Windows,
     ThinkerProtocolError,
 )
@@ -612,7 +613,10 @@ class Qwen3OmniDuplexForConditionalGeneration(Qwen3OmniMoeForConditionalGenerati
                 continue
             payload = getattr(row, "payload", None)
             system2_result = payload.get("system2_result") if isinstance(payload, dict) else None
-            window = self._stage0_windows.window_for(row.request_id, system2_result=system2_result)
+            bias = payload.get(CONTROL_LOGIT_BIAS_KEY) if isinstance(payload, dict) else None
+            window = self._stage0_windows.window_for(
+                row.request_id, system2_result=system2_result, control_logit_bias=bias
+            )
             if window.closed:
                 continue
             _mask_illegal_logits(logits[row_idx], window)
@@ -806,17 +810,19 @@ def _mask_illegal_logits(row_logits: torch.Tensor, window: object) -> None:
     # and a phase that forces a protocol token drops it. Passing protocol tokens
     # alone cannot tell the two apart, which masked text out of every phase.
     values[_TEXT_PROBE_TOKEN_ID] = 0.0
-    legal = set(window.constrain(values).keys())
-    if _TEXT_PROBE_TOKEN_ID in legal:
-        illegal = [token_id for token_id in present if token_id not in legal]
+    constrained = window.constrain(values)
+    if _TEXT_PROBE_TOKEN_ID in constrained:
+        illegal = [token_id for token_id in present if token_id not in constrained]
         if illegal:
             row_logits[illegal] = float("-inf")
+        for token_id in present:
+            if token_id in constrained and constrained[token_id] != values[token_id]:
+                row_logits[token_id] = constrained[token_id]
         return
-    masked = row_logits.clone()
     row_logits.fill_(float("-inf"))
-    candidates = [token_id for token_id in legal if token_id < vocab]
+    candidates = [token_id for token_id in constrained if token_id < vocab]
     for token_id in candidates:
-        row_logits[token_id] = masked[token_id]
+        row_logits[token_id] = constrained[token_id]
     # The phase keeps only these few candidates, and ``<|unit_end|>`` is often
     # the only one. It is also the request's stop token, so an upstream
     # processor can mask it. The row would then be all ``-inf``, the sampler

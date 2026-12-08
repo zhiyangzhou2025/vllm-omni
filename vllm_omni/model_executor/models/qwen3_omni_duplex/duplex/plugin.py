@@ -37,6 +37,7 @@ from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.input import (
     load_system_items,
 )
 from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.sampling import (
+    CONTROL_LOGIT_BIAS_KEY,
     MAX_GENERATED_TOKENS_PER_WINDOW,
     window_decision,
     window_token_ids,
@@ -150,6 +151,22 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         code2wav = next((stage.stage_id for stage in stages if getattr(stage, "model_stage", None) == "code2wav"), None)
         self.data_plane.set_audio_stage(code2wav)
 
+    def validate_client_extra_body(self, extra_body: object) -> None:
+        super().validate_client_extra_body(extra_body)
+        if not isinstance(extra_body, Mapping) or CONTROL_LOGIT_BIAS_KEY not in extra_body:
+            return
+        bias = extra_body[CONTROL_LOGIT_BIAS_KEY]
+        if not isinstance(bias, dict) or any(
+            name not in {"speak", "listen", "launch", "cancel"}
+            or type(value) not in (int, float)
+            or not -100 <= value <= 100
+            for name, value in bias.items()
+        ):
+            raise DuplexRuntimeConfigError(
+                "control_logit_bias requires speak/listen/launch/cancel biases between -100 and 100",
+                code="invalid_control_logit_bias",
+            )
+
     def configure_sampling_params(
         self,
         *,
@@ -202,6 +219,15 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             exact_samples=INPUT_SAMPLES_PER_UNIT,
             model="Qwen3-Omni-Duplex",
         )
+        extra = session_config.get("extra_body")
+        bias = extra.get(CONTROL_LOGIT_BIAS_KEY) if isinstance(extra, Mapping) else None
+        if bias or (isinstance(payload, Mapping) and CONTROL_LOGIT_BIAS_KEY in payload):
+            assert isinstance(payload, Mapping)
+            window_payload = dict(payload)
+            window_payload.pop(CONTROL_LOGIT_BIAS_KEY, None)
+            if isinstance(bias, dict) and bias:
+                window_payload[CONTROL_LOGIT_BIAS_KEY] = dict(bias)
+            payload = window_payload
         # Only the first append carries tokens of its own: the system prefix.
         # Later appends close the previous window with ``<|unit_end|>``, which
         # ``build_audio_window_prompt`` reserves from the sequence number.
