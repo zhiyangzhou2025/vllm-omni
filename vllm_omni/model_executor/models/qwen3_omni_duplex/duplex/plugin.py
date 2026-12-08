@@ -157,13 +157,11 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             return
         bias = extra_body[CONTROL_LOGIT_BIAS_KEY]
         if not isinstance(bias, dict) or any(
-            name not in {"speak", "listen", "launch", "cancel"}
-            or type(value) not in (int, float)
-            or not -100 <= value <= 100
+            name not in {"listen", "launch", "cancel"} or type(value) not in (int, float) or not -100 <= value <= 100
             for name, value in bias.items()
         ):
             raise DuplexRuntimeConfigError(
-                "control_logit_bias requires speak/listen/launch/cancel biases between -100 and 100",
+                "control_logit_bias requires listen/launch/cancel biases between -100 and 100",
                 code="invalid_control_logit_bias",
             )
 

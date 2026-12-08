@@ -52,7 +52,7 @@ def test_control_step_can_only_sample_listen_or_speak() -> None:
 def test_control_logit_bias_reaches_sampler_and_expires_with_window() -> None:
     stage = _Stage()
     row = _row("req")
-    row.payload = {"control_logit_bias": {"speak": 2.0, "listen": -1.0, "launch": 3.0, "cancel": -4.0}}
+    row.payload = {"control_logit_bias": {"listen": -1.0, "launch": 3.0, "cancel": -4.0}}
 
     def logits_for(row: SimpleNamespace) -> torch.Tensor:
         logits = torch.full((1, DUPLEX_TOKENS.non_idle + 1), 5.0)
@@ -60,7 +60,7 @@ def test_control_logit_bias_reaches_sampler_and_expires_with_window() -> None:
         return logits
 
     logits = logits_for(row)
-    assert logits[0, DUPLEX_TOKENS.speak] == 7.0
+    assert logits[0, DUPLEX_TOKENS.speak] == 5.0
     assert logits[0, DUPLEX_TOKENS.listen] == 4.0
     assert torch.isneginf(logits[0, DUPLEX_TOKENS.launch])
     assert stage.sample(logits, _metadata("req")).sampled_token_ids.item() == DUPLEX_TOKENS.speak
@@ -83,6 +83,21 @@ def test_control_logit_bias_reaches_sampler_and_expires_with_window() -> None:
     logits_for(row)
     stage._stage0_windows.window_for("req").observe(DUPLEX_TOKENS.speak)
     assert logits_for(row)[0, DUPLEX_TOKENS.cancel] == 1.0
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_positive_listen_control_logit_bias_prefers_listen() -> None:
+    stage = _Stage()
+    row = _row("req")
+    row.payload = {"control_logit_bias": {"listen": 2.0}}
+    logits = torch.full((1, DUPLEX_TOKENS.non_idle + 1), 5.0)
+
+    stage.prepare_duplex_sampling(logits, None, (row,))
+
+    assert logits[0, DUPLEX_TOKENS.listen] == 7.0
+    assert logits[0, DUPLEX_TOKENS.speak] == 5.0
+    assert stage.sample(logits, _metadata("req")).sampled_token_ids.item() == DUPLEX_TOKENS.listen
 
 
 def test_listen_forces_unit_end_before_the_window_closes() -> None:

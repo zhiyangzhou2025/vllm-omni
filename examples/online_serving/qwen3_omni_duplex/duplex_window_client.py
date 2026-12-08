@@ -43,7 +43,7 @@ Use repeatable paired flags to set decision biases before window 0 and restore
 zero after four windows. Each update waits for ``session.updated`` before the
 next append. To restore a nonzero configuration, send that mapping instead::
 
-    ... --update-at -1 --update-json '{"extra_body":{"control_logit_bias":{"speak":2,"listen":-1,"launch":0.5,"cancel":-0.5}}}' \
+    ... --update-at -1 --update-json '{"extra_body":{"control_logit_bias":{"listen":-1,"launch":0.5,"cancel":-0.5}}}' \
         --update-at 3 --update-json '{"extra_body":{"control_logit_bias":{}}}'
 """
 

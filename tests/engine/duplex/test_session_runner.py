@@ -2482,17 +2482,19 @@ async def test_qwen_control_logit_bias_session_updates_snapshot_each_append(monk
         return await h.run(commands.UpdateSession(patch={"extra_body": {key: bias}}, event_id="evt-bias"))
 
     try:
-        original = {"speak": 1}
+        original = {"listen": -1}
         temporary = {"listen": 4, "launch": -2, "cancel": 3}
         assert types(await update(original)) == ["session.updated"]
         await h.run(append_audio(7680))
         assert h.runner.model_state.context_locked
         assert types(await update(temporary)) == ["session.updated"]
         previous_temperature = h.session.config.temperature
-        events = await h.run(commands.UpdateSession(patch={"extra_body": {key: {"cancel": True}}, "temperature": 0.3}))
-        assert types(events) == ["error"]
-        assert events[0].code == "invalid_control_logit_bias"
-        assert h.session.config.temperature == previous_temperature
+        for invalid in ({"cancel": True}, {"listen": 2, "speak": 1}):
+            events = await h.run(commands.UpdateSession(patch={"extra_body": {key: invalid}, "temperature": 0.3}))
+            assert types(events) == ["error"]
+            assert events[0].code == "invalid_control_logit_bias"
+            assert h.session.config.temperature == previous_temperature
+            assert h.session.config.extra_body[key] == temporary
         await h.run(append_audio(7680))
         assert types(await h.run(commands.UpdateSession(patch={"temperature": 0.3}))) == ["session.updated"]
         await h.run(append_audio(7680))

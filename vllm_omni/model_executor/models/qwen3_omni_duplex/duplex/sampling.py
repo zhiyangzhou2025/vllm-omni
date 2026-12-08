@@ -56,7 +56,6 @@ class Stage0Window:
     def constrain(self, logits: dict[int, float]) -> dict[int, float]:
         return self.state.control_logits(
             logits,
-            speak_bias=self._bias.get("speak", 0.0),
             listen_bias=self._bias.get("listen", 0.0),
             launch_bias=self._bias.get("launch", 0.0),
             cancel_bias=self._bias.get("cancel", 0.0),
