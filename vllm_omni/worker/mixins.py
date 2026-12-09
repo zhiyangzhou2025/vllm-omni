@@ -25,6 +25,18 @@ class OmniWorkerMixin:
             invalidate()
         super().reset_weights()  # type: ignore[misc]
 
+    def omni_release_session_window(self, session_id: str) -> None:
+        """Release a model-owned duplex window through a string-addressed worker RPC."""
+        model = self.model_runner.get_model()
+        release = getattr(model, "release_session_window", None)
+        if release is not None:
+            release(session_id)
+
+    def omni_release_shm_resources(self, request_ids: list[str]) -> int:
+        """Release native data-plane SHM resources through a named worker RPC."""
+        release = getattr(self.model_runner, "release_omni_shm_resources", None)
+        return 0 if release is None else release(request_ids)
+
     def prepare_first_frame_weight_change(self, has_active_requests: bool) -> bool:
         """Switch future requests to the downstream codec before either copy changes."""
         model = self.model_runner.get_model()

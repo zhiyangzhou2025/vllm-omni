@@ -163,15 +163,56 @@ def test_input_stream_is_registered_only_after_parent_admission(mocker):
     engine.scheduler.register_input_stream.assert_called_once_with("valid", stream)
 
 
-def test_release_reaches_native_data_plane_runner(mocker):
-    """MRv2 sends from the runner, so the release must reach its data plane."""
+class _WorkerRPCWrapper:
+    """Mirror WorkerWrapperBase's delegation of named RPCs to its worker."""
+
+    def __init__(self, worker):
+        self.worker = worker
+
+    def __getattr__(self, name):
+        return getattr(self.worker, name)
+
+
+def _omni_worker_for_rpc(runner):
+    from vllm_omni.worker.mixins import OmniWorkerMixin
+
+    worker = object.__new__(OmniWorkerMixin)
+    worker.model_runner = runner
+    return _WorkerRPCWrapper(worker)
+
+
+def test_release_session_window_uses_named_worker_rpc(mocker):
     runner = mocker.Mock()
-    worker_wrapper = SimpleNamespace(worker=SimpleNamespace(model_runner=runner))
+    model = runner.get_model.return_value
+    worker_wrapper = _omni_worker_for_rpc(runner)
+    policy = mocker.Mock()
+    engine = StageEngineCoreProc.__new__(StageEngineCoreProc)
+    engine.scheduler = SimpleNamespace(_window_policy=policy)
+
+    def collective_rpc(method, args=()):
+        assert method == "omni_release_session_window"
+        return [run_method(worker_wrapper, method, args, {})]
+
+    engine.model_executor = SimpleNamespace(collective_rpc=collective_rpc)
+
+    engine.omni_release_session_window("session-1")
+
+    policy.release_session.assert_called_once_with("session-1")
+    model.release_session_window.assert_called_once_with("session-1")
+
+
+def test_release_reaches_native_data_plane_runner_through_named_rpc(mocker):
+    """MRv2 sends from the runner, so the named release reaches its data plane."""
+    runner = mocker.Mock()
+    worker_wrapper = _omni_worker_for_rpc(runner)
     engine = StageEngineCoreProc.__new__(StageEngineCoreProc)
     engine.scheduler = SimpleNamespace(chunk_transfer_adapter=None, _native_data_plane=True)
-    engine.model_executor = SimpleNamespace(
-        collective_rpc=lambda method, args=(): [run_method(worker_wrapper, method, args, {})]
-    )
+
+    def collective_rpc(method, args=()):
+        assert method == "omni_release_shm_resources"
+        return [run_method(worker_wrapper, method, args, {})]
+
+    engine.model_executor = SimpleNamespace(collective_rpc=collective_rpc)
 
     engine.omni_release_request_resources(["a", "b"])
 
