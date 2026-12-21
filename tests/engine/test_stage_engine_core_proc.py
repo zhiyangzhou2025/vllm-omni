@@ -163,19 +163,51 @@ def test_input_stream_is_registered_only_after_parent_admission(mocker):
     engine.scheduler.register_input_stream.assert_called_once_with("valid", stream)
 
 
-def test_release_reaches_native_data_plane_runner(mocker):
-    """MRv2 sends from the runner, so the release must reach its data plane."""
-    runner = mocker.Mock()
-    worker_wrapper = SimpleNamespace(worker=SimpleNamespace(model_runner=runner))
+def _make_cleanup_engine(runner: Any, mocker: MockerFixture) -> StageEngineCoreProc:
+    from vllm_omni.worker.mixins import OmniWorkerMixin
+
+    worker = OmniWorkerMixin.__new__(OmniWorkerMixin)
+    worker.model_runner = runner
     engine = StageEngineCoreProc.__new__(StageEngineCoreProc)
-    engine.scheduler = SimpleNamespace(chunk_transfer_adapter=None, _native_data_plane=True)
     engine.model_executor = SimpleNamespace(
-        collective_rpc=lambda method, args=(): [run_method(worker_wrapper, method, args, {})]
+        collective_rpc=mocker.Mock(side_effect=lambda method, args=(): [run_method(worker, method, args, {})])
     )
+    return engine
+
+
+def test_release_session_window_uses_named_worker_rpc(mocker: MockerFixture) -> None:
+    runner = mocker.Mock()
+    policy = mocker.Mock()
+    engine = _make_cleanup_engine(runner, mocker)
+    engine.scheduler = SimpleNamespace(_window_policy=policy)
+
+    engine.omni_release_session_window("session-1")
+
+    policy.release_session.assert_called_once_with("session-1")
+    engine.model_executor.collective_rpc.assert_called_once_with("omni_release_session_window", args=("session-1",))
+    runner.get_model.return_value.release_session_window.assert_called_once_with("session-1")
+
+
+def test_release_reaches_native_data_plane_runner(mocker: MockerFixture) -> None:
+    """MRv2 sends from the runner, so the named RPC must reach its data plane."""
+    runner = mocker.Mock()
+    engine = _make_cleanup_engine(runner, mocker)
+    engine.scheduler = SimpleNamespace(chunk_transfer_adapter=None, _native_data_plane=True)
 
     engine.omni_release_request_resources(["a", "b"])
 
+    engine.model_executor.collective_rpc.assert_called_once_with("omni_release_shm_resources", args=(["a", "b"],))
     runner.release_omni_shm_resources.assert_called_once_with(["a", "b"])
+
+
+def test_cleanup_worker_without_release_hooks() -> None:
+    from vllm_omni.worker.mixins import OmniWorkerMixin
+
+    worker = OmniWorkerMixin.__new__(OmniWorkerMixin)
+    worker.model_runner = SimpleNamespace(get_model=object)
+
+    assert worker.omni_release_session_window("session-1") is None
+    assert worker.omni_release_shm_resources(["a"]) == 0
 
 
 class WrappedUniProcExecutor(UniProcExecutor):
