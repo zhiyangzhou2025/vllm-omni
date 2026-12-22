@@ -63,6 +63,11 @@ _OMNI_MODELS = {
         "qwen3_omni_code2wav",
         "Qwen3OmniMoeCode2Wav",
     ),
+    "Qwen3OmniDuplexForConditionalGeneration": (
+        "qwen3_omni_duplex",
+        "qwen3_omni_duplex",
+        "Qwen3OmniDuplexForConditionalGeneration",
+    ),
     # Step-Audio2 models
     "StepAudio2ForCausalLM": (
         "step_audio2",

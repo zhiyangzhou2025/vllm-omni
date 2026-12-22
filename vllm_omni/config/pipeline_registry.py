@@ -151,6 +151,11 @@ from vllm_omni.model_executor.models.qwen3_omni.pipeline import (
     QWEN3_OMNI_THINKER_ONLY_PIPELINE,
     resolve_qwen3_omni_pipeline,
 )
+from vllm_omni.model_executor.models.qwen3_omni_duplex.pipeline import (
+    QWEN3_OMNI_DUPLEX_PIPELINE,
+    QWEN3_OMNI_DUPLEX_TALKER_CODE2WAV_PIPELINE,
+    QWEN3_OMNI_DUPLEX_THINKER_PIPELINE,
+)
 from vllm_omni.model_executor.models.qwen3_tts.pipeline import QWEN3_TTS_FUSED_PIPELINE, QWEN3_TTS_PIPELINE
 from vllm_omni.model_executor.models.realtime_venus.pipeline import REALTIME_VENUS_OMNI_PIPELINE
 from vllm_omni.model_executor.models.sage_interaction.pipeline import SAGE_INTERACTION_PIPELINE
@@ -282,6 +287,9 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     # checkpoint now infers `qwen2_5_omni_thinker`; alias the full pipeline.
     "qwen2_5_omni_thinker": QWEN2_5_OMNI_PIPELINE,
     "qwen2_5_omni_thinker_only": QWEN2_5_OMNI_THINKER_ONLY_PIPELINE,
+    "qwen3_omni_duplex": QWEN3_OMNI_DUPLEX_PIPELINE,
+    "qwen3_omni_duplex_talker_code2wav": QWEN3_OMNI_DUPLEX_TALKER_CODE2WAV_PIPELINE,
+    "qwen3_omni_duplex_thinker": QWEN3_OMNI_DUPLEX_THINKER_PIPELINE,
     "qwen3_omni_moe": resolve_qwen3_omni_pipeline,
     "qwen3_omni_moe_resumable": QWEN3_OMNI_RESUMABLE_PIPELINE,
     # Same upstream thinker unwrap applies to Qwen3-Omni-MoE checkpoints.
