@@ -87,8 +87,9 @@ def plan_history_trim(
     required_tokens: int,
     target_tokens: int,
     max_removed_tokens: int | None = None,
+    allow_unaligned: bool = False,
 ) -> HistoryTrimPlan | None:
-    """Select a page-aligned prefix of complete, closed speaking-turn groups."""
+    """Select a closed boundary, preferring page alignment over repacking."""
     if prefix_tokens < 0 or prefix_tokens > len(token_ids) or block_size <= 0:
         raise ValueError("Invalid Qwen3-Omni-Duplex history prefix or block size")
     if required_tokens <= 0:
@@ -119,13 +120,17 @@ def plan_history_trim(
         removed = cursor - prefix_tokens
         if (
             not speaking
-            and removed % block_size == 0
+            and (allow_unaligned or removed % block_size == 0)
             and removed >= required_tokens
             and (max_removed_tokens is None or removed <= max_removed_tokens)
             and cursor < len(token_ids)
         ):
             candidates.append(HistoryTrimPlan(prefix_tokens, removed, windows))
-    return min(candidates, key=lambda plan: abs(plan.removed_tokens - target_tokens), default=None)
+    return min(
+        candidates,
+        key=lambda plan: (plan.removed_tokens % block_size != 0, abs(plan.removed_tokens - target_tokens)),
+        default=None,
+    )
 
 
 def build_audio_window_prompt(

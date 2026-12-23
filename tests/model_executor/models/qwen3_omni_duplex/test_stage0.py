@@ -320,6 +320,72 @@ def test_a_session_that_asked_for_no_voice_sends_none() -> None:
     assert "speaker" not in append
 
 
+def test_scheduler_history_trim_can_cut_closed_turns_without_page_alignment() -> None:
+    from vllm_omni.model_executor.models.qwen3_omni_duplex.window_kv import (
+        Qwen3OmniDuplexSchedulerWindowPolicy,
+    )
+
+    prefix = [42] * 9
+    tokens = DUPLEX_TOKENS
+    # The first closed boundary is at row 13, and subsequent turns are each
+    # 64 rows long. No closed boundary is aligned to a 64-row KV page.
+    first = _window(tokens.speak, 101, tokens.turn_eos)
+    turn = _window(tokens.speak, 102, 103) + _window() * 4 + _window(tokens.turn_eos)
+    assert len(first) == 13 and len(turn) == 64
+    prompt = prefix + first + turn * 6
+    blocks = [SimpleNamespace(block_id=i, ref_cnt=1) for i in (14, 5, 9, 12, 2, 17, 11)]
+    other_blocks = [SimpleNamespace(block_id=i, ref_cnt=1) for i in (4, 13)]
+
+    class FullAttentionManager:
+        block_size = 64
+        req_to_blocks = {"req": blocks, "other": other_blocks}
+        num_cached_block = {}
+
+    freed = []
+    group = FullAttentionManager()
+    scheduler = SimpleNamespace(
+        max_model_len=410,
+        kv_cache_manager=SimpleNamespace(
+            enable_caching=False,
+            coordinator=SimpleNamespace(single_type_managers=[group]),
+            block_pool=SimpleNamespace(free_blocks=freed.extend),
+        ),
+    )
+    request = SimpleNamespace(
+        request_id="req",
+        prompt_token_ids=prompt.copy(),
+        _all_token_ids=prompt.copy(),
+        num_prompt_tokens=len(prompt),
+        num_computed_tokens=len(prompt),
+        block_hashes=[],
+        sampling_params=SimpleNamespace(max_tokens=8),
+    )
+    update = SimpleNamespace(
+        prompt_token_ids=_US,
+        model_intermediate_buffer={
+            "duplex": {
+                "data_plane": True,
+                "runtime_config": {"system_prefix_token_ids": prefix},
+            },
+        },
+    )
+    policy = Qwen3OmniDuplexSchedulerWindowPolicy()
+    policy.prepare_append(scheduler, request, update, segment_output_ids=[], completed_terminator=None)
+
+    assert request.prompt_token_ids == prefix + turn * 5
+    assert request._all_token_ids == request.prompt_token_ids
+    assert request.num_computed_tokens == request.num_prompt_tokens == len(prefix) + 320
+    assert group.req_to_blocks == {"req": [blocks[0], *blocks[2:]], "other": other_blocks}
+    trim = update.model_intermediate_buffer["duplex"]["history_trim"]
+    assert trim["repack_source_blocks"] == [b.block_id for b in blocks]
+    assert trim["repack_target_blocks"] == [b.block_id for b in group.req_to_blocks["req"]]
+    assert trim["repack_shift"] == trim["trimmed_tokens"] == 77
+    assert trim["repack_rows"] == len(request.prompt_token_ids)
+    assert not freed
+    policy.observe_progress(request)
+    assert freed == [blocks[1]]
+
+
 def test_scheduler_history_trim_defers_free_until_worker_progress() -> None:
     from vllm_omni.model_executor.models.qwen3_omni_duplex.window_kv import (
         Qwen3OmniDuplexSchedulerWindowPolicy,
@@ -392,15 +458,15 @@ def test_scheduler_history_trim_defers_free_until_worker_progress() -> None:
     assert pool.released
 
 
-def test_worker_history_trim_uses_mrv2_rope_state_and_kv_layout() -> None:
+@pytest.mark.parametrize("repack", [False, True], ids=["aligned", "unaligned"])
+def test_worker_history_trim_uses_mrv2_rope_state_and_kv_layout(repack: bool) -> None:
     from vllm_omni.model_executor.models.qwen3_omni_duplex.qwen3_omni_duplex import (
         Qwen3OmniDuplexForConditionalGeneration,
     )
 
     prefix_tokens, block_size, prompt_len = 9, 16, 26
     cache = torch.arange(5 * 2 * block_size * 3).reshape(5, 2, block_size, 3).clone()
-    prefix = cache[0, :, :prefix_tokens, :].clone()
-    tail = cache[2, :, prefix_tokens:, :].clone()
+    original = cache.clone()
     positions = torch.arange(prompt_len).repeat(3, 1)
 
     class RopeState:
@@ -421,13 +487,17 @@ def test_worker_history_trim_uses_mrv2_rope_state_and_kv_layout() -> None:
         def apply_staged_writes(self) -> None:
             self.delta = self.staged_delta
 
+    cumulative = 371 if repack else 352
     trim = {
-        "source_block_id": 2,
-        "prefix_block_id": 0,
+        "source_block_id": 1 if repack else 2,
         "prefix_tokens": prefix_tokens,
         "block_size": block_size,
-        "trimmed_tokens": 352,
+        "trimmed_tokens": cumulative,
     }
+    if repack:
+        trim.update(repack_source_blocks=[0, 1, 2], repack_target_blocks=[0, 2], repack_shift=19, repack_rows=26)
+    else:
+        trim["prefix_block_id"] = 0
     runner = SimpleNamespace(
         req_states=SimpleNamespace(req_id_to_index={"req": 4}),
         model_state=SimpleNamespace(rope_state=RopeState()),
@@ -447,12 +517,20 @@ def test_worker_history_trim_uses_mrv2_rope_state_and_kv_layout() -> None:
         SimpleNamespace(model_stage="thinker"), runner, scheduled
     )
 
-    assert torch.equal(cache[0, :, :prefix_tokens, :], prefix)
-    assert torch.equal(cache[0, :, prefix_tokens:, :], tail)
+    assert torch.equal(cache[0, :, :prefix_tokens, :], original[0, :, :prefix_tokens, :])
+    if repack:
+        for row in range(prefix_tokens, prompt_len):
+            target_page, target_offset = divmod(row, block_size)
+            source_page, source_offset = divmod(row + 19, block_size)
+            assert torch.equal(cache[2 * target_page, :, target_offset, :], original[source_page, :, source_offset, :])
+        assert torch.equal(cache[2, :, prompt_len - block_size :, :], original[2, :, prompt_len - block_size :, :])
+    else:
+        assert torch.equal(cache[0, :, prefix_tokens:, :], original[2, :, prefix_tokens:, :])
+    assert torch.equal(cache[3:], original[3:])
     assert positions[:, :prefix_tokens].tolist() == [list(range(prefix_tokens))] * 3
-    assert positions[:, prefix_tokens:].tolist() == [list(range(prefix_tokens + 352, prompt_len + 352))] * 3
-    assert runner.model_state.rope_state.delta == 352
-    assert "source_block_id" not in trim
+    assert positions[:, prefix_tokens:].tolist() == [list(range(prefix_tokens + cumulative, prompt_len + cumulative))] * 3
+    assert runner.model_state.rope_state.delta == cumulative
+    assert not {"source_block_id", "repack_shift", "prefix_block_id"}.intersection(trim)
 
 
 def test_audio_window_rejects_missing_audio() -> None:

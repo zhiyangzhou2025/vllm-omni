@@ -119,14 +119,31 @@ class Qwen3OmniDuplexForConditionalGeneration(Qwen3OmniMoeForConditionalGenerati
             if "source_block_id" in trim:
                 block_size = int(trim["block_size"])
                 source = int(trim["source_block_id"])
-                target = int(trim["prefix_block_id"])
                 caches = list(getattr(runner, "kv_caches", ()) or ())
                 if not caches or any(cache.ndim != 4 or cache.shape[2] != block_size for cache in caches):
                     raise ValueError("Qwen3-Omni-Duplex history trim requires uniform full-attention KV pages")
-                for cache in caches:
-                    cache[target, :, prefix_tokens:block_size, :].copy_(
-                        cache[source, :, prefix_tokens:block_size, :]
-                    )
+                repacked = "repack_shift" in trim
+                if repacked:
+                    source_blocks = trim.pop("repack_source_blocks")
+                    target_blocks = trim.pop("repack_target_blocks")
+                    shift = int(trim.pop("repack_shift"))
+                    rows = int(trim.pop("repack_rows"))
+                    device = caches[0].device
+                    target_rows = torch.arange(prefix_tokens, rows, device=device)
+                    source_rows = target_rows + shift
+                    src_page = torch.tensor(source_blocks, device=device)[source_rows // block_size]
+                    dst_page = torch.tensor(target_blocks, device=device)[target_rows // block_size]
+                    src_row, dst_row = source_rows % block_size, target_rows % block_size
+                    for cache in caches:
+                        # Advanced indexing gathers a distinct tensor, so this
+                        # remains safe when source and destination pages overlap.
+                        cache[dst_page, :, dst_row, :] = cache[src_page, :, src_row, :]
+                else:
+                    target = int(trim.pop("prefix_block_id"))
+                    for cache in caches:
+                        cache[target, :, prefix_tokens:block_size, :].copy_(
+                            cache[source, :, prefix_tokens:block_size, :]
+                        )
 
             # MRv2 stores staged MRoPE positions and the decode delta in
             # RopeState, not on a per-request object. Shift the compacted prompt
@@ -140,14 +157,14 @@ class Qwen3OmniDuplexForConditionalGeneration(Qwen3OmniMoeForConditionalGenerati
             rope_state.apply_staged_writes()
             if "source_block_id" in trim:
                 logger.info(
-                    "Qwen duplex reanchor request=%s source=%d caches=%d prefix=%d delta=%d",
+                    "Qwen duplex reanchor request=%s source=%d caches=%d prefix=%d delta=%d repacked=%d",
                     req_id,
                     trim.pop("source_block_id"),
                     len(caches),
                     prefix_tokens,
                     delta,
+                    repacked,
                 )
-                trim.pop("prefix_block_id")
 
     def _make_thinker_sampler(self, sampler: Any) -> tuple[Qwen3OmniDuplexThinkerSampler, None]:
         return Qwen3OmniDuplexThinkerSampler(sampler, self), None

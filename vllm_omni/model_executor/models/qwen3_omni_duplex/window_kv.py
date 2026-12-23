@@ -2,12 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Qwen3-Omni-Duplex Stage 0 history compaction for MRv2.
 
-The policy is deliberately Qwen-specific.  It uses the same page-aligned,
-closed-speaking-turn planner that the protocol already exposes, while the
-model-side hook copies the retained tail into the non-aligned system-prefix
-page before the next forward.  Other models keep the scheduler's normal
-streaming-session path because this policy is selected only by the Qwen
-pipeline.
+The policy is deliberately Qwen-specific. It prefers a page-aligned cut at a
+closed speaking turn, where only the system-prefix page needs patching. If
+there is no aligned cut, the model-side hook repacks retained KV rows before
+the next forward. Other models keep their normal streaming-session path.
 """
 
 from __future__ import annotations
@@ -159,6 +157,7 @@ class Qwen3OmniDuplexSchedulerWindowPolicy:
             required_tokens=required_tokens,
             target_tokens=max(required_tokens, max_model_len // 4),
             max_removed_tokens=len(prompt_ids) - prefix_tokens - 2 * block_size,
+            allow_unaligned=True,
         )
         if plan is None:
             return None
@@ -166,7 +165,8 @@ class Qwen3OmniDuplexSchedulerWindowPolicy:
         blocks = list(getattr(group, "req_to_blocks", {}).get(request.request_id, ()))
         tail_start = prefix_tokens + plan.removed_tokens
         source_index = tail_start // block_size
-        if source_index <= 0 or source_index + 1 >= len(blocks):
+        aligned = plan.removed_tokens % block_size == 0
+        if aligned and (source_index <= 0 or source_index + 1 >= len(blocks)):
             return None
         block_pool = getattr(getattr(scheduler, "kv_cache_manager", None), "block_pool", None)
         if block_pool is None or not callable(getattr(block_pool, "free_blocks", None)):
@@ -176,10 +176,32 @@ class Qwen3OmniDuplexSchedulerWindowPolicy:
         if any(getattr(block, "ref_cnt", 1) != 1 for block in blocks):
             return None
 
-        retained = [blocks[0], *blocks[source_index + 1 :]]
-        held = blocks[1 : source_index + 1]
-        if not retained or not held:
-            return None
+        copy_plan: dict[str, int | list[int]]
+        if aligned:
+            retained = [blocks[0], *blocks[source_index + 1 :]]
+            held = blocks[1 : source_index + 1]
+            copy_plan = {"prefix_block_id": int(blocks[0].block_id)}
+        else:
+            computed = request.num_computed_tokens
+            original_pages = (computed + block_size - 1) // block_size
+            retained_rows = computed - plan.removed_tokens
+            retained_pages = (retained_rows + block_size - 1) // block_size
+            if len(blocks) < original_pages or retained_rows <= prefix_tokens:
+                return None
+            # Reuse the prefix page and the old tail pages as destinations.
+            # A page can be both a source and a destination; the worker gathers
+            # all source rows before overwriting any rows in that layer.
+            skipped_pages = plan.removed_tokens // block_size
+            end = skipped_pages + retained_pages
+            retained = [blocks[0], *blocks[skipped_pages + 1 : end]]
+            held = blocks[1 : skipped_pages + 1] + blocks[end:]
+            copy_plan = {
+                "repack_source_blocks": [int(block.block_id) for block in blocks[:original_pages]],
+                "repack_target_blocks": [int(block.block_id) for block in retained],
+                "repack_shift": plan.removed_tokens,
+                "repack_rows": retained_rows,
+            }
+        source_block_id = int(blocks[source_index].block_id)
 
         group.req_to_blocks[request.request_id] = retained
         del request.prompt_token_ids[prefix_tokens:tail_start]
@@ -210,11 +232,11 @@ class Qwen3OmniDuplexSchedulerWindowPolicy:
             plan.removed_windows,
             plan.removed_tokens,
             request.num_prompt_tokens,
-            blocks[source_index].block_id,
+            source_block_id,
         )
         duplex["history_trim"] = {
-            "source_block_id": int(blocks[source_index].block_id),
-            "prefix_block_id": int(blocks[0].block_id),
+            **copy_plan,
+            "source_block_id": source_block_id,
             "block_size": block_size,
             "prefix_tokens": prefix_tokens,
             "trimmed_tokens": request._duplex_trimmed_tokens,
