@@ -27,6 +27,7 @@ Talker -> Code2Wav (``talker2code2wav_async_chunk``)
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -250,18 +251,25 @@ def thinker2talker(
     return results
 
 
-# Frames already sent to Code2Wav for the current turn, per request. The
-# connector snapshots the request when it enqueues a chunk and processes the
-# snapshot later, so the chunk's own meta still names the previous window and
-# cannot tell where a turn starts. The Talker, which runs in the same process,
-# marks the request instead when it prefills a turn's first window.
-_TURN_FRAMES: dict[str, list[torch.Tensor]] = {}
-_TURN_STARTED: set[str] = set()
+@dataclass(slots=True)
+class _TurnContext:
+    frames: torch.Tensor | None = None
+
+
+# The connector's request snapshot can still name the previous window. The
+# Talker runs in the same process and opens a fresh context at turn prefill.
+_TURN_CONTEXTS: dict[str, _TurnContext] = {}
 
 
 def mark_turn_start(request_id: str) -> None:
-    """Drop the request's frames before its next chunk: a new turn has begun."""
-    _TURN_STARTED.add(request_id)
+    """Start a turn with no left context from the previous turn."""
+    _TURN_CONTEXTS[request_id] = _TurnContext()
+
+
+def discard_turn_context(request_id: str) -> None:
+    """Release a finished Talker request without discarding a live peer."""
+    if _TURN_CONTEXTS.pop(request_id, None) is not None:
+        logger.debug("Released duplex codec context req=%s", request_id)
 
 
 def talker2code2wav_async_chunk(
@@ -271,28 +279,26 @@ def talker2code2wav_async_chunk(
     is_finished: bool = False,
 ) -> Any:
     """The shared streamed edge, with the turn's earlier frames as left context."""
+    request_id = request.external_req_id
+    # A chunk already being processed may use its old context, but must not
+    # reinsert it after a turn replacement or a terminal request notification.
+    turn = _TURN_CONTEXTS.get(request_id)
     out = _qwen3_omni.talker2code2wav_async_chunk(transfer_manager, multimodal_output, request, is_finished)
     if out is None or getattr(out, "codes", None) is None or out.codes.audio is None:
         return out
-    request_id = request.external_req_id
-    if request_id in _TURN_STARTED:
-        _TURN_STARTED.discard(request_id)
-        _TURN_FRAMES.pop(request_id, None)
-    history = _TURN_FRAMES.get(request_id, [])
     frames = out.codes.audio.reshape(_CODEC_GROUPS, -1)
     new = frames[:, int(out.meta.left_context_size) :]
     connector = getattr(transfer_manager, "connector", None)
     raw_cfg = getattr(connector, "config", {}) or {}
     cfg = raw_cfg.get("extra", raw_cfg) if isinstance(raw_cfg, dict) else {}
     max_left = max(0, int(cfg.get("codec_left_context_frames", 25)))
-    context = torch.cat(history, 1)[:, -max_left:] if history and max_left else new[:, :0]
+    history = turn.frames if turn is not None else None
+    context = history[:, -max_left:] if history is not None and max_left else new[:, :0]
     combined = torch.cat([context.to(new.device, new.dtype), new], 1)
     out.codes.audio = combined.reshape(-1)
     out.meta.left_context_size = int(context.shape[1])
-    if max_left:
-        _TURN_FRAMES[request_id] = [combined[:, -max_left:].detach().clone()]
-    else:
-        _TURN_FRAMES.pop(request_id, None)
+    if turn is not None and max_left:
+        turn.frames = combined[:, -max_left:].detach().clone()
     logger.debug(
         "Duplex codec window req=%s new_frames=%d left_context=%d",
         request_id,

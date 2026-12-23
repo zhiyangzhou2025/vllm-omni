@@ -98,6 +98,11 @@ class Qwen3OmniDuplexForConditionalGeneration(Qwen3OmniMoeForConditionalGenerati
             self._duplex_sampling_payloads.pop(request_id, None)
             if self.model_stage == "thinker":
                 self._stage0_windows.discard(request_id)
+        if self.model_stage == "talker":
+            from vllm_omni.model_executor.stage_input_processors.qwen3_omni_duplex import discard_turn_context
+
+            for request_id in request_ids:
+                discard_turn_context(request_id)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Stream the checkpoint with the code predictor's subtree kept whole.
