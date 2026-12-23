@@ -331,6 +331,7 @@ class ToolCallAbandonReason(str, Enum):
     EPOCH_CANCELLED = "epoch_cancelled"
     CLIENT_CANCELLED = "client_cancelled"
     CLIENT_FAILED = "client_failed"
+    MODEL_CANCELLED = "model_cancelled"
     #: Not a settlement: a repeat of an abandoned call, never exposed or recorded.
     SUPPRESSED = "suppressed"
 

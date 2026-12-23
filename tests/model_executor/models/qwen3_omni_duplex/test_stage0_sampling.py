@@ -199,7 +199,9 @@ def test_only_a_final_tool_result_ends_the_generation(result: str, active: bool)
     stage = _Stage()
     _close_speak_window(stage, DUPLEX_TOKENS.launch)
     logits = torch.full((1, DUPLEX_TOKENS.non_idle + 1), 5.0)
-    row = SimpleNamespace(row_idx=0, request_id="req", payload={"system2_result": result})
+    row = SimpleNamespace(
+        row_idx=0, request_id="req", payload={"system2_result": result, "system2_launch_window": 1}
+    )
     stage.prepare_duplex_sampling(logits, None, (row,))
     # The result applies when a window opens; later steps of it do not reset it.
     assert stage._stage0_windows.window_for("req").state.active_generation is active

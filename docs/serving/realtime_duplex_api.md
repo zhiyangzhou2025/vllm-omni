@@ -910,7 +910,8 @@ stream. The runtime never executes it: it projects the call to the client as
 `response.function_call_arguments.done` with a `call_id` (plus the projected
 `item_id` / `response_id`) and waits for the client to send the result back as
 a `conversation.item.create` item of type `function_call_output`. Between those
-two events the call is *pending*, and it settles exactly once:
+two events the call is *pending*, and it settles exactly once. A model may
+explicitly accept interim results without settling (see System 2 below):
 
 | Terminal state | When |
 | --- | --- |
@@ -975,11 +976,12 @@ this way rather than sending its error as `function_call_output`: the session
 cannot tell an error string from a result, and would pass it to the model. A
 `call_id` that is unknown or already settled gets `invalid_function_call_cancel`.
 
-**Knowing a call ended.** Every call that ends without a result produces
+**Knowing a call ended.** A call that times out or is cancelled produces
 `duplex.function_call.settled`, whose `event` body carries `call_id`, `state`
 (`timed_out` or `cancelled`), `reason` (`timeout`, `epoch_cancelled`,
-`client_cancelled` or `client_failed`) and `epoch`. Stop the tool and discard its
-result when this arrives.
+`client_cancelled`, `client_failed` or `model_cancelled`) and `epoch`. Stop the
+matching tool and discard unsent results when this arrives. No acknowledgement
+is required; the notification does not mean the application has already stopped.
 
 **Repeated calls.** A pending, timed-out or cancelled call blocks later calls with
 the same name and arguments, compared as JSON so key order does not matter. A
@@ -1017,6 +1019,30 @@ they settle as `cancelled`. With `keep`, they stay pending and can still be
 answered, so only the deadline, `function_call.cancel` or close ends them. A result
 already accepted follows the model's existing retirement rules either way.
 
+**System 2 in custom Qwen3-Omni-Duplex.** This is not the turn-based Qwen3-Omni
+adapter. `<|launch|>` publishes the built-in `system2_launch` function with
+arguments `{"generation_id": "<call_id>"}`. The application chooses the task;
+the model and server provide no `question`. Send every result segment as a
+`function_call_output` for that same `call_id`. Its `output` is a JSON-encoded
+string representing `{"result_index": 0, "content": "first part", "final": false}`.
+Start at index 0 and increment by one. While pending, a repeated index is
+acknowledged without replacing its first accepted content, and an out-of-order
+index is refused. `function_response_backlog` means the segment was not accepted;
+keep streaming input so the queue can drain and retry the same index.
+
+`conversation.item.created` acknowledges admission, not model consumption.
+Only an accepted `final: true` settles the call; intermediate results neither
+settle it nor extend its deadline. The model takes at most one queued segment
+per real input window. Continue sending audio rather than `response.create`;
+the server does not insert extra silence to deliver a result.
+
+`<|cancel|>` stops a pending call with `model_cancelled` without interrupting
+foreground speech. It drops results not yet submitted to the model. A window
+already submitted cannot be recalled. If the final segment was already accepted,
+its terminal state stays `accepted`, even if the segment is still queued and
+will be discarded. This model does not support `function_call_interrupt_policy: keep`:
+a call belongs to the Thinker request that launched it.
+
 **Discovering what a model supports.** `capabilities` reports these fields. The
 model sets them; a client only reads them.
 
@@ -1034,13 +1060,14 @@ model sets them; a client only reads them.
 | `none` | The model has no tool support. Non-empty `tools` is refused with `tools_unsupported`. | MiniCPM-o, PersonaPlex, Aura |
 | `declared` | The client defines the tools. The model reads their name, description and parameters in its prompt and calls them by name. | Qwen3-Omni, Nemotron VoiceChat |
 | `delegate_only` | The model has one built-in function, `delegate`, which hands a plain-language question to the application. Other tools are refused. | JoyAI-VL-Interaction, Realtime-Venus Omni |
+| `system2_control` | The model emits the built-in `system2_launch` trigger, not the task body. It does not accept declared tools. | Custom Qwen3-Omni-Duplex |
 
 `function_call_output_continuation` values:
 
 | Value | What the client does after `function_call_output` | Models |
 | --- | --- | --- |
 | `client_response_create` | Send `response.create`. The model is turn-based, and the result is used in the response that event opens. Without it, the result waits for the next user turn. | Qwen3-Omni |
-| `automatic` | No `response.create`. The result is fed into a later frame of the running request. Keep streaming input or silence for native model time. | Nemotron VoiceChat, Realtime-Venus Omni |
+| `automatic` | No `response.create`. The result is fed into a later frame of the running request. Keep streaming input or silence for native model time. | Nemotron VoiceChat, Realtime-Venus Omni, custom Qwen3-Omni-Duplex |
 | `next_observation` | Nothing more. The next camera commit carries the result. To have it spoken, send a short user turn such as "Answer now with the result you received." | JoyAI-VL-Interaction |
 | `none` | Not applicable: the model has no tool support. | MiniCPM-o, PersonaPlex, Aura |
 

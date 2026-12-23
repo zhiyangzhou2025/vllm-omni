@@ -42,7 +42,9 @@ class Stage0Window:
         *,
         active_generation: bool = False,
         control_logit_bias: Mapping[str, float] | None = None,
+        number: int = 1,
     ) -> None:
+        self.number = number
         self._bias = dict(control_logit_bias or {})
         self.state = ThinkerWindowState(
             tokens=DUPLEX_TOKENS,
@@ -72,34 +74,51 @@ class Stage0Windows:
 
     Whether a System 2 generation is running outlives the window: a closed
     window's ``<|launch|>`` / ``<|cancel|>`` carry it into the next one, and a
-    final tool result injected ahead of a window ends it.
+    final tool result injected ahead of a window ends the matching launch.
     """
 
     def __init__(self, user_signal: UserSignalMode) -> None:
         self._user_signal = user_signal
         self._windows: dict[str, Stage0Window] = {}
-        self._active: dict[str, bool] = {}
+        self._active_launch: dict[str, int] = {}
+
+    def discard(self, request_id: str) -> None:
+        self._windows.pop(request_id, None)
+        self._active_launch.pop(request_id, None)
 
     def window_for(
         self,
         request_id: str,
         *,
         system2_result: str | None = None,
+        system2_launch_window: int | None = None,
         control_logit_bias: Mapping[str, float] | None = None,
     ) -> Stage0Window:
         window = self._windows.get(request_id)
         if window is None or window.closed:
-            active = self._active.get(request_id, False)
+            active = self._active_launch.get(request_id)
+            number = 1
             if window is not None:
+                number = window.number + 1
                 actions = window.state.actions
                 if "launch" in actions:
-                    active = True
+                    active = window.number
                 elif "cancel" in actions:
-                    active = False
-            if system2_result == "final":
-                active = False
-            self._active[request_id] = active
-            window = Stage0Window(self._user_signal, active_generation=active, control_logit_bias=control_logit_bias)
+                    active = None
+            # A result already submitted before a cancel/relaunch can still be
+            # prefetched, but it must not clear the new launch's active state.
+            if system2_result in ("final", "reset") and system2_launch_window == active:
+                active = None
+            if active is None:
+                self._active_launch.pop(request_id, None)
+            else:
+                self._active_launch[request_id] = active
+            window = Stage0Window(
+                self._user_signal,
+                active_generation=active is not None,
+                control_logit_bias=control_logit_bias,
+                number=number,
+            )
             self._windows[request_id] = window
         return window
 

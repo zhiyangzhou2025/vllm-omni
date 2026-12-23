@@ -7,25 +7,35 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict, cast
 from uuid import uuid4
 
 from vllm.logger import init_logger
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 
-from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexSessionConfig
+from vllm_omni.engine.duplex.config import (
+    FUNCTION_CALL_INTERRUPT_POLICY_KEY,
+    DuplexCapabilities,
+    DuplexSessionConfig,
+)
 from vllm_omni.engine.duplex.contracts import (
     DuplexAppendPlan,
     DuplexFence,
     DuplexOutputAction,
     DuplexOutputDecision,
+    ToolCallAbandonReason,
 )
-from vllm_omni.engine.duplex.plugin import DuplexModelPlugin, DuplexModelSessionState, DuplexRuntimeConfigError
+from vllm_omni.engine.duplex.plugin import (
+    DuplexFunctionOutput,
+    DuplexModelPlugin,
+    DuplexModelSessionState,
+    DuplexRuntimeConfigError,
+)
 from vllm_omni.model_executor.common.duplex.payload import decode_pcm_f32le_payload
 from vllm_omni.model_executor.models.qwen3_omni_duplex.audio_window import extract_audio_features
 from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.data_plane import (
     FUNCTION_CALL_KEY,
-    SYSTEM2_CANCEL,
+    FUNCTION_CANCEL_KEY,
     SYSTEM2_LAUNCH,
     Qwen3OmniDuplexDataPlane,
 )
@@ -72,17 +82,18 @@ if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
     from vllm.config import ModelConfig
 
-    from vllm_omni.engine.duplex.session.tool_calls import ToolCallOrigin, ToolCallSettlement
+    from vllm_omni.engine.duplex.session.tool_calls import ToolCallAbandonment
 
 logger = init_logger(__name__)
 
 PLUGIN_ID = "qwen3_omni_duplex"
 # A System 2 result enters the Thinker's context in the reference runtime's form.
 TOOL_BLOCK_TEMPLATE = "<|im_start|>tool\n{content}<|im_end|>\n"
-# The accepted result the next append carries, and the private prompt key that
-# names it once that append is planned.
-SYSTEM2_PENDING_KEY = "system2_pending_result"
+_SYSTEM2_KEY = "_qwen3_duplex_system2"
 _SYSTEM2_SUBMITTED_KEY = "_qwen3_duplex_system2_submitted"
+_MAX_QUEUED_RESULTS = 8
+_MAX_QUEUED_TOOL_TOKENS = 2048
+_MAX_RESULT_CHARS = 4000
 _SYSTEM_AUDIO_STATE_KEY = "_qwen3_duplex_system_audio_state"
 # The session's system prompt, wrapped in the chat template. A client that sets
 # no instructions gets the reference runtime's prompt.
@@ -92,6 +103,24 @@ SYSTEM_PREFIX_TEMPLATE = "<|im_start|>system\n{instructions}<|im_end|>\n"
 # ``<|listen|>`` nor ``<|turn_eos|>`` stops the request: the protocol samples
 # one of them and then constrains the next step to ``<|unit_end|>``.
 WINDOW_STOP_TOKEN_IDS = (DUPLEX_TOKENS.unit_end,)
+
+
+class _System2Result(TypedDict):
+    index: int
+    token_ids: list[int]
+    final: bool
+
+
+class _System2(TypedDict):
+    call_id: str
+    next_index: int
+    results: list[_System2Result]
+    reset: bool
+    launch_window: int
+
+
+def _system2(runtime: Mapping[str, object]) -> _System2 | None:
+    return cast(_System2 | None, runtime.get(_SYSTEM2_KEY))
 
 
 def _modalities(values: object) -> tuple[str, ...]:
@@ -115,6 +144,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
     """Serve Stage 0 as one resumable request of exact audio windows."""
 
     plugin_id = PLUGIN_ID
+    private_runtime_config_keys = frozenset({_SYSTEM2_KEY, _SYSTEM2_SUBMITTED_KEY})
     silence_continuation_samples = INPUT_SAMPLES_PER_UNIT
     silence_continuation_sample_rate_hz = INPUT_SAMPLE_RATE_HZ
     # Stage 0's text reaches the client even when a later stage is the final one.
@@ -139,8 +169,6 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         self._speak_turn_modalities: dict[str, tuple[str, ...]] = {}
         # Kept so a session update before the first window can re-encode the prefix.
         self._instructions_model_config: ModelConfig | None = None
-        # The System 2 result each planned append carries, until the stage accepts it.
-        self._pending_system2: dict[str, Mapping[str, object]] = {}
         self._tokenizers: dict[str, PreTrainedTokenizerBase] = {}
         # The checkpoint's voices, loaded once from the stage-0 model config.
         # ``None`` means "not attempted".
@@ -153,7 +181,14 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
 
     def validate_client_extra_body(self, extra_body: object) -> None:
         super().validate_client_extra_body(extra_body)
-        if not isinstance(extra_body, Mapping) or CONTROL_LOGIT_BIAS_KEY not in extra_body:
+        if not isinstance(extra_body, Mapping):
+            return
+        if extra_body.get(FUNCTION_CALL_INTERRUPT_POLICY_KEY) == "keep":
+            raise DuplexRuntimeConfigError(
+                "Qwen3-Omni-Duplex cannot keep a System 2 call after its Thinker request is retired",
+                code="unsupported_function_call_interrupt_policy",
+            )
+        if CONTROL_LOGIT_BIAS_KEY not in extra_body:
             return
         bias = extra_body[CONTROL_LOGIT_BIAS_KEY]
         if not isinstance(bias, dict) or any(
@@ -231,16 +266,27 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         # ``build_audio_window_prompt`` reserves from the sequence number.
         self._request_session_keys[request_id] = str(runtime_config.get("duplex_session_key", request_id))
         prefix = () if request_id in self._submitted_prefix else self._system_prefix_token_ids(runtime_config)
-        # An accepted System 2 result enters ahead of this window. It stays in
-        # the runtime until the stage accepts this append.
-        result = runtime_config.get(SYSTEM2_PENDING_KEY)
+        # Carry one result on a real window. Planning does not consume it.
+        system2 = _system2(runtime_config)
         tool_token_ids: list[int] = []
-        if isinstance(result, Mapping):
-            tool_token_ids = [int(token_id) for token_id in result["token_ids"]]
-            payload = {**dict(payload), "system2_result": "final" if result["final"] else "partial"}  # type: ignore[call-overload]
-            self._pending_system2[request_id] = result
-        else:
-            self._pending_system2.pop(request_id, None)
+        submitted: tuple[str, int | None] | None = None
+        if system2 is not None and isinstance(payload, Mapping) and not payload.get("engine_injected_unit"):
+            if system2["reset"]:
+                payload = {
+                    **payload,
+                    "system2_result": "reset",
+                    "system2_launch_window": system2["launch_window"],
+                }
+                submitted = (system2["call_id"], None)
+            elif system2["results"]:
+                result = system2["results"][0]
+                tool_token_ids = result["token_ids"]
+                payload = {
+                    **payload,
+                    "system2_result": "final" if result["final"] else "partial",
+                    "system2_launch_window": system2["launch_window"],
+                }
+                submitted = (system2["call_id"], result["index"])
         audio_state = session_config.get(_SYSTEM_AUDIO_STATE_KEY)
         if _SYSTEM_AUDIO_STATE_KEY in session_config:
             session_config = {key: value for key, value in session_config.items() if key != _SYSTEM_AUDIO_STATE_KEY}
@@ -251,7 +297,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             request_id=request_id,
             fence=fence,
             session_config=session_config,
-            runtime_config={key: value for key, value in runtime_config.items() if key != SYSTEM2_PENDING_KEY},
+            runtime_config={key: value for key, value in runtime_config.items() if key != _SYSTEM2_KEY},
             seq=seq,
             turn_seq=turn_seq,
             payload=payload,
@@ -264,111 +310,149 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             self._pending_system_audio[request_id] = audio_state
         else:
             self._pending_system_audio.pop(request_id, None)
-        if isinstance(result, Mapping):
-            prompt[_SYSTEM2_SUBMITTED_KEY] = result["call_id"]
+        if submitted is not None:
+            prompt[_SYSTEM2_SUBMITTED_KEY] = submitted
         self._pending_prefix[request_id] = prefix
         return DuplexAppendPlan(prompt=prompt)
 
     def runtime_patch_for_submitted_prompt(self, prompt: dict[str, object]) -> Mapping[str, object] | None:
-        call_id = prompt.pop(_SYSTEM2_SUBMITTED_KEY, None)
-        return None if call_id is None else {_SYSTEM2_SUBMITTED_KEY: call_id}
+        submitted = prompt.pop(_SYSTEM2_SUBMITTED_KEY, None)
+        return None if submitted is None else {_SYSTEM2_SUBMITTED_KEY: submitted}
 
     def reconcile_submitted_runtime(
         self, current: Mapping[str, object], updated: Mapping[str, object]
     ) -> dict[str, object] | None:
-        """Drop the submitted result only; one accepted while the append was planned stays."""
-        reconciled = dict(updated)
-        call_id = reconciled.pop(_SYSTEM2_SUBMITTED_KEY, None)
-        if call_id is None:
+        """Consume only the matching result or reset after Stage 0 accepts it."""
+        submitted = cast(tuple[str, int | None] | None, updated.get(_SYSTEM2_SUBMITTED_KEY))
+        if submitted is None:
             return None
-        pending = current.get(SYSTEM2_PENDING_KEY)
-        if isinstance(pending, Mapping) and pending.get("call_id") == call_id:
-            reconciled.pop(SYSTEM2_PENDING_KEY, None)
+        call_id, index = submitted
+        reconciled = dict(current)
+        system2 = _system2(current)
+        if system2 is None or system2["call_id"] != call_id:
+            return reconciled
+        if index is None:
+            reconciled.pop(_SYSTEM2_KEY)
+        elif system2["results"] and system2["results"][0]["index"] == index:
+            head, *remaining = system2["results"]
+            if head["final"]:
+                reconciled.pop(_SYSTEM2_KEY)
+            else:
+                reconciled[_SYSTEM2_KEY] = {**system2, "results": remaining}
         return reconciled
 
     def parse_function_call(self, model_result: Mapping[str, object]) -> dict[str, str] | None:
         call = model_result.get(FUNCTION_CALL_KEY)
         return dict(call) if isinstance(call, Mapping) else None
 
-    def runtime_config_for_function_output(
+    def note_published_function_call(
+        self, runtime_config: Mapping[str, object], *, call_id: str, history_len: int
+    ) -> dict[str, object]:
+        system2: _System2 = {
+            "call_id": call_id,
+            "next_index": 0,
+            "results": [],
+            "reset": False,
+            "launch_window": int(call_id.rsplit("_", 1)[1]),
+        }
+        return {**runtime_config, _SYSTEM2_KEY: system2}
+
+    def queued_tool_call_id(self, runtime_config: Mapping[str, object]) -> str | None:
+        system2 = _system2(runtime_config)
+        return system2["call_id"] if system2 is not None and not system2["reset"] else None
+
+    def model_tool_cancellation(
+        self, runtime_config: Mapping[str, object], model_result: Mapping[str, object]
+    ) -> str | None:
+        if model_result.get(FUNCTION_CANCEL_KEY) is True:
+            system2 = _system2(runtime_config)
+            return system2["call_id"] if system2 is not None else None
+        return None
+
+    def prepare_function_output(
         self,
         config: DuplexSessionConfig,
         current: Mapping[str, object],
         item: Mapping[str, object],
         *,
-        history_len: int | None = None,
-    ) -> dict[str, object] | None:
-        """Render a launch result as the ToolBlock the next window carries.
-
-        A cancel acknowledgement only settles its call, and so does any output
-        for a launch whose generation ended while its result was owed. Any
-        other launch result must answer the call its generation still awaits,
-        and its ``output`` is ``{"content": str, "final": bool}``; ``content``
-        enters verbatim.
-        """
-        del config, history_len
-        call_id, name = item.get("call_id"), item.get("name")
-        if name == SYSTEM2_CANCEL or call_id in self.data_plane.abandoned_calls:
-            return None
-        if name != SYSTEM2_LAUNCH or not isinstance(call_id, str):
-            raise DuplexRuntimeConfigError(
-                f"Qwen3-Omni-Duplex has no System 2 call {call_id!r}", code="invalid_function_call_output"
-            )
-        request_id = self.data_plane.call_requests.get(call_id)
-        generation = self.data_plane.system2.get(request_id) if request_id is not None else None
-        if generation is None or generation.awaiting != call_id:
-            raise DuplexRuntimeConfigError(
-                f"System 2 call {call_id} is not the one its generation awaits", code="invalid_function_call_output"
-            )
-        try:
-            output = json.loads(item.get("output"))  # type: ignore[arg-type]
-        except (TypeError, ValueError):
-            output = None
+        history_len: int,
+    ) -> DuplexFunctionOutput:
+        system2 = _system2(current)
         if (
-            not isinstance(output, dict)
-            or not isinstance(output.get("content"), str)
-            or not isinstance(output.get("final"), bool)
+            item.get("name") != SYSTEM2_LAUNCH
+            or system2 is None
+            or system2["reset"]
+            or item.get("call_id") != system2["call_id"]
         ):
             raise DuplexRuntimeConfigError(
-                'a System 2 result is the JSON object {"content": str, "final": bool}',
+                "no active System 2 call for this result", code="invalid_function_call_output"
+            )
+        raw = item.get("output")
+        output = None
+        if isinstance(raw, str):
+            try:
+                output = json.loads(raw)
+            except (ValueError, RecursionError):
+                pass
+        if (
+            not isinstance(output, dict)
+            or type(index := output.get("result_index")) is not int
+            or index < 0
+            or not isinstance(content := output.get("content"), str)
+            or not isinstance(final := output.get("final"), bool)
+        ):
+            raise DuplexRuntimeConfigError(
+                'a System 2 result must be {"result_index": non-negative int, "content": str, "final": bool}',
                 code="invalid_function_call_output",
             )
-        token_ids = self._encode_tool_block(output["content"])
-        if current.get(SYSTEM2_PENDING_KEY) is not None:
-            logger.warning("System 2 result %s replaces one the Thinker has not read", call_id)
-        return {
-            **current,
-            SYSTEM2_PENDING_KEY: {
-                "call_id": call_id,
-                "generation_id": generation.generation_id,
-                "token_ids": token_ids,
-                "final": output["final"],
-            },
-        }
+        if index < system2["next_index"]:
+            # The index is an idempotency key; the first accepted body wins.
+            return DuplexFunctionOutput(settle=False, continue_response=False)
+        if index != system2["next_index"]:
+            raise DuplexRuntimeConfigError(
+                f"expected System 2 result_index {system2['next_index']}, got {index}",
+                code="invalid_function_call_output",
+            )
+        if len(content) > _MAX_RESULT_CHARS:
+            raise DuplexRuntimeConfigError("System 2 result is too long", code="invalid_function_call_output")
+        results = system2["results"]
+        token_ids = self._encode_tool_block(content)
+        if len(token_ids) > _MAX_QUEUED_TOOL_TOKENS:
+            raise DuplexRuntimeConfigError(
+                "one System 2 result exceeds the ToolBlock token limit", code="invalid_function_call_output"
+            )
+        if (
+            len(results) >= _MAX_QUEUED_RESULTS
+            or len(token_ids) + sum(len(result["token_ids"]) for result in results) > _MAX_QUEUED_TOOL_TOKENS
+        ):
+            raise DuplexRuntimeConfigError("System 2 result queue is full", code="function_response_backlog")
+        segment: _System2Result = {"index": index, "token_ids": token_ids, "final": final}
+        updated: _System2 = {**system2, "next_index": index + 1, "results": [*results, segment]}
+        # Do not create a synthetic input window or request a response.
+        return DuplexFunctionOutput({**current, _SYSTEM2_KEY: updated}, settle=final, continue_response=False)
 
-    def function_output_continues_response(self) -> bool:
-        """A result waits for the next client window, which carries it.
-
-        Stage 0 reads one audio window per append, and the result enters the
-        one the client sends next. Continuing the response here would submit a
-        window the client never sent and shift the model's timeline by a unit.
-        """
-        return False
-
-    def on_tool_call_settled(self, settlement: ToolCallSettlement) -> None:
-        self.data_plane.settled_call(settlement.origin.call_id)
-
-    def on_tool_calls_closed(self, origins: tuple[ToolCallOrigin, ...]) -> None:
-        for origin in origins:
-            self.data_plane.settled_call(origin.call_id)
+    def runtime_config_for_abandoned_tool_call(
+        self,
+        config: DuplexSessionConfig,
+        current: Mapping[str, object],
+        abandonment: ToolCallAbandonment,
+        *,
+        history_len: int,
+    ) -> dict[str, object] | None:
+        system2 = _system2(current)
+        if system2 is None or system2["call_id"] != abandonment.origin.call_id:
+            return None
+        if abandonment.reason is ToolCallAbandonReason.MODEL_CANCELLED:
+            # The worker already saw its own cancel action.
+            return {key: value for key, value in current.items() if key != _SYSTEM2_KEY}
+        return {**current, _SYSTEM2_KEY: {**system2, "results": [], "reset": True}}
 
     def retire_pending_function_output(
         self, config: DuplexSessionConfig, current: Mapping[str, object]
     ) -> dict[str, object] | None:
-        del config
-        if current.get(SYSTEM2_PENDING_KEY) is None:
-            return None
-        return {key: value for key, value in current.items() if key != SYSTEM2_PENDING_KEY}
+        if _SYSTEM2_KEY in current:
+            return {key: value for key, value in current.items() if key != _SYSTEM2_KEY}
+        return None
 
     def _encode_tool_block(self, content: str) -> list[int]:
         tokenizer = self._tokenizer(self._instructions_model_config)
@@ -448,9 +532,6 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         audio_state = self._pending_system_audio.pop(request_id, None)
         if audio_state is not None:
             audio_state.system_audio_features = ()
-        result = self._pending_system2.pop(request_id, None)
-        if result is not None:
-            self.data_plane.submitted_result(request_id, str(result["generation_id"]), final=bool(result["final"]))
 
     def _close_session(self, session_id: str) -> None:
         from vllm_omni.engine.duplex.contracts import duplex_resource_request_belongs_to_session
@@ -464,7 +545,6 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
                 audio_state = self._pending_system_audio.pop(request_id, None)
                 if audio_state is not None:
                     audio_state.system_audio_features = ()
-                self._pending_system2.pop(request_id, None)
 
     def create_session_state(self) -> Qwen3OmniDuplexSessionState:
         return Qwen3OmniDuplexSessionState()
@@ -501,6 +581,8 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             stage_handoff_transport="scheduler_data_plane",
             chunk_period_ms=UNIT_DURATION_MS,
             target_barge_in_latency_ms=None,
+            tool_mode="system2_control",
+            function_call_output_continuation="automatic",
         )
 
     def _load_supported_speakers(self, model_config: object | None) -> None:

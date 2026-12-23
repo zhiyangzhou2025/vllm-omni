@@ -54,6 +54,15 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+@dataclass(frozen=True, slots=True)
+class DuplexFunctionOutput:
+    """A prepared function result; the ledger revalidates before installing it."""
+
+    runtime_config: dict[str, object] | None = None
+    settle: bool = True
+    continue_response: bool = True
+
+
 class DuplexRuntimeConfigError(ValueError):
     """A model plugin rejected client-visible runtime configuration."""
 
@@ -1151,6 +1160,20 @@ class DuplexModelPlugin(ABC):
         del model_result
         return None
 
+    def model_tool_cancellation(
+        self, runtime_config: Mapping[str, object], model_result: Mapping[str, object]
+    ) -> str | None:
+        """Recognize a model action cancelling an already exposed call."""
+        return None
+
+    def queued_tool_call_id(self, runtime_config: Mapping[str, object]) -> str | None:
+        """Opt into checking an append's queued tool input against the ledger.
+
+        A terminal mailbox notification can lag the ledger decision. A plugin
+        choosing this hook must strip stale input in its abandonment hook.
+        """
+        return None
+
     def function_call_releases_turn(self, model_result: Mapping[str, object]) -> bool:
         """Whether publishing this call finishes a non-resumable turn.
 
@@ -1186,6 +1209,17 @@ class DuplexModelPlugin(ABC):
         """
         del config, current, item, history_len
         return None
+
+    def prepare_function_output(
+        self,
+        config: DuplexSessionConfig,
+        current: Mapping[str, object],
+        item: Mapping[str, object],
+        *,
+        history_len: int,
+    ) -> DuplexFunctionOutput:
+        """Prepare an admission. Ordinary tools settle on their first result."""
+        return DuplexFunctionOutput(self.runtime_config_for_function_output(config, current, item, history_len=history_len))
 
     def note_published_function_call(
         self,

@@ -1698,7 +1698,7 @@ class DuplexSessionRunner:
         if settlement.state is ToolCallState.TIMED_OUT and call_id not in self._applied_tool_call_settlements:
             self._emit_error(
                 "tool_result_timeout",
-                f"no function_call_output for {call_id} arrived before tool_result_timeout_s; "
+                f"function call {call_id} did not complete before tool_result_timeout_s; "
                 "the call expired in the session ledger and a late result is refused",
             )
         reason = settlement.reason

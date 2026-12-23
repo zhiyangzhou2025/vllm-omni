@@ -71,43 +71,15 @@ class _TurnAudio:
 
 
 SYSTEM2_LAUNCH = "system2_launch"
-SYSTEM2_CANCEL = "system2_cancel"
-# The projected result that carries one System 2 call. It is its own result
-# with no text, because the session publishes a recognized call and drops the
-# rest of that result.
 FUNCTION_CALL_KEY = "qwen3_duplex_function_call"
-
-
-@dataclass
-class System2Generation:
-    """One request's System 2 generation, as the client sees it.
-
-    ``generation_id`` names the generation the model launched and has neither
-    cancelled nor received a final result for. ``awaiting`` is the one launch
-    call whose result is still owed. ``relaunch`` asks the next closed window
-    to publish the call for the generation's next result.
-    """
-
-    generation_id: str | None = None
-    awaiting: str | None = None
-    result_index: int = 0
-    relaunch: bool = False
-
-
-def _new_call_id() -> str:
-    return f"call_{uuid4().hex}"
+FUNCTION_CANCEL_KEY = "qwen3_duplex_function_cancel"
 
 
 class Qwen3OmniDuplexDataPlane(DuplexDataPlane):
     def __init__(self, encode_audio: Any = None) -> None:
         self.terminal: set[str] = set()
         self._user_speech: dict[str, _UserSpeech] = {}
-        self.system2: dict[str, System2Generation] = {}
-        # Every published call names the request it belongs to until it settles.
-        self.call_requests: dict[str, str] = {}
-        # Launch calls still owed a result whose generation has ended. Their
-        # result settles the call and is dropped.
-        self.abandoned_calls: set[str] = set()
+        self._tool_action_windows: dict[str, int] = {}
         self._encode_audio = encode_audio
         # Set by the plugin once the deployment's stages are known. None means
         # this deployment has no audio stage, so Stage 0 behaves as before.
@@ -151,82 +123,11 @@ class Qwen3OmniDuplexDataPlane(DuplexDataPlane):
             for request_id, turns in self._turns.items()
             if not duplex_resource_request_belongs_to_session(request_id, session_id)
         }
-        self.system2 = {
-            request_id: generation
-            for request_id, generation in self.system2.items()
+        self._tool_action_windows = {
+            request_id: window
+            for request_id, window in self._tool_action_windows.items()
             if not duplex_resource_request_belongs_to_session(request_id, session_id)
         }
-        self.call_requests = {
-            call_id: request_id
-            for call_id, request_id in self.call_requests.items()
-            if not duplex_resource_request_belongs_to_session(request_id, session_id)
-        }
-        self.abandoned_calls &= self.call_requests.keys()
-
-    def _abandon(self, generation: System2Generation) -> None:
-        if generation.awaiting is not None:
-            self.abandoned_calls.add(generation.awaiting)
-        generation.generation_id = generation.awaiting = None
-
-    def _system2_calls(self, request_id: str, actions: Sequence[int]) -> list[dict[str, str]]:
-        """The calls one closed window publishes, in the order the model acted."""
-        generation = self.system2.setdefault(request_id, System2Generation())
-        calls: list[dict[str, str]] = []
-        for token_id in actions:
-            if token_id == DUPLEX_TOKENS.cancel and generation.generation_id is not None:
-                calls.append(self._publish(request_id, SYSTEM2_CANCEL, {"generation_id": generation.generation_id}))
-                self._abandon(generation)
-                generation.relaunch = False
-            elif token_id == DUPLEX_TOKENS.launch:
-                self._abandon(generation)
-                call_id = _new_call_id()
-                generation.generation_id = generation.awaiting = call_id
-                generation.result_index = 0
-                generation.relaunch = False
-                calls.append(
-                    self._publish(
-                        request_id, SYSTEM2_LAUNCH, {"generation_id": call_id, "result_index": 0}, call_id=call_id
-                    )
-                )
-        if generation.relaunch and generation.generation_id is not None:
-            generation.relaunch = False
-            generation.result_index += 1
-            generation.awaiting = _new_call_id()
-            calls.append(
-                self._publish(
-                    request_id,
-                    SYSTEM2_LAUNCH,
-                    {"generation_id": generation.generation_id, "result_index": generation.result_index},
-                    call_id=generation.awaiting,
-                )
-            )
-        return calls
-
-    def _publish(
-        self, request_id: str, name: str, arguments: dict[str, object], *, call_id: str | None = None
-    ) -> dict[str, str]:
-        call_id = call_id or _new_call_id()
-        self.call_requests[call_id] = request_id
-        return {"call_id": call_id, "name": name, "arguments": json.dumps(arguments)}
-
-    def settled_call(self, call_id: str) -> None:
-        """The client answered, or can no longer answer, this call."""
-        self.abandoned_calls.discard(call_id)
-        request_id = self.call_requests.pop(call_id, None)
-        generation = self.system2.get(request_id) if request_id is not None else None
-        if generation is not None and generation.awaiting == call_id:
-            generation.awaiting = None
-
-    def submitted_result(self, request_id: str, generation_id: str, *, final: bool) -> None:
-        """A result reached the Thinker: end its generation or ask for the next result."""
-        generation = self.system2.get(request_id)
-        if generation is None or generation.generation_id != generation_id:
-            return
-        if final:
-            generation.generation_id = generation.awaiting = None
-            generation.relaunch = False
-        elif generation.awaiting is None:
-            generation.relaunch = True
 
     def project(self, result: object, *, context: object | None = None) -> Iterable[dict[str, object]]:
         if not isinstance(result, dict):
@@ -313,17 +214,36 @@ class Qwen3OmniDuplexDataPlane(DuplexDataPlane):
         yield projected
         if decision is None:
             return
-        # The window's text and audio go out first; each call follows on its own.
-        for call in self._system2_calls(request_id, window_actions(token_ids)):
-            yield {
+        actions = window_actions(token_ids)
+        window = closed_window_count(token_ids)
+        if not actions or window <= self._tool_action_windows.get(request_id, 0):
+            return
+        self._tool_action_windows[request_id] = window
+        # Keep the order of model actions, including cancel then launch in one
+        # window. The session owns both call settlement and the result queue.
+        for action in actions:
+            control: dict[str, object] = {
                 **projected,
                 "text": "",
                 "is_listen": False,
                 "model_listen": False,
                 "end_of_turn": False,
                 "user_speech_events": [],
-                FUNCTION_CALL_KEY: call,
             }
+            if action == DUPLEX_TOKENS.cancel:
+                control[FUNCTION_CANCEL_KEY] = True
+            elif action == DUPLEX_TOKENS.launch:
+                # The private ID suffix ties queued results to the same launch
+                # window on the worker, even across an in-flight cancel/relaunch.
+                call_id = f"call_{uuid4().hex}_{window}"
+                control[FUNCTION_CALL_KEY] = {
+                    "name": SYSTEM2_LAUNCH,
+                    "call_id": call_id,
+                    "arguments": json.dumps({"generation_id": call_id}),
+                }
+            else:
+                continue
+            yield control
 
     def _project_with_audio(
         self,
@@ -358,7 +278,7 @@ class Qwen3OmniDuplexDataPlane(DuplexDataPlane):
                     "model_turn_id": model_turn_id,
                 }
             for projected in self._project_stage0(output, model_turn_id=model_turn_id, response_format=response_format):
-                if FUNCTION_CALL_KEY in projected:
+                if FUNCTION_CALL_KEY in projected or FUNCTION_CANCEL_KEY in projected:
                     yield projected
                     continue
                 in_flight = turns.done_turn < turns.s_turn

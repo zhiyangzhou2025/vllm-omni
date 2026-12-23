@@ -601,6 +601,20 @@ class ModelChannel:
                 self._ctx.plugin.bind_history_context(
                     state=self._ctx.model_state, snapshot=snapshot, ledger=session.context_ledger
                 )
+            append_runtime = dict(request_context.runtime_config)
+            queued_call_id = self._ctx.plugin.queued_tool_call_id(append_runtime)
+            call = self._ctx.tool_calls.record(queued_call_id) if queued_call_id is not None else None
+            if call is not None and call.reason is not None:
+                # The ledger may have settled before its mailbox notice. This
+                # snapshot must not feed a cancelled result to the worker.
+                abandoned = self._ctx.plugin.runtime_config_for_abandoned_tool_call(
+                    session.config,
+                    append_runtime,
+                    ToolCallAbandonment(call.origin, call.reason),
+                    history_len=len(session.history),
+                )
+                if abandoned is not None:
+                    append_runtime = abandoned
             append_plan = await self._ctx.plugin.prepare_append_plan(
                 request_id=request_id,
                 fence=fence,
@@ -609,7 +623,7 @@ class ModelChannel:
                     state=self._ctx.model_state,
                     payload=prompt_payload,
                 ),
-                runtime_config=dict(request_context.runtime_config),
+                runtime_config=append_runtime,
                 seq=reservation.update.seq,
                 turn_seq=reservation.update.turn_seq,
                 payload=payload,
@@ -1695,6 +1709,31 @@ class ModelChannel:
         if updated_runtime is not None:
             session.replace_runtime_config(copy.deepcopy(updated_runtime))
 
+    async def _cancel_model_tool_call(self, call_id: str) -> None:
+        session = self._ctx.session
+        ledger = self._ctx.tool_calls
+        call = ledger.record(call_id)
+        if call is None or call.admission_epoch != session.epoch:
+            return
+        reason = ToolCallAbandonReason.MODEL_CANCELLED
+        try:
+            updated = self._ctx.plugin.runtime_config_for_abandoned_tool_call(
+                session.config,
+                copy.deepcopy(dict(session.runtime_config)),
+                ToolCallAbandonment(call.origin, reason),
+                history_len=len(session.history),
+            )
+            if call.is_pending:
+                ledger.cancel(call_id, reason=reason, epoch=session.epoch)
+            # A final result may already have settled the call, but still be
+            # queued for the next window. Discard it without changing the tombstone.
+            if updated is not None:
+                session.replace_runtime_config(updated)
+        except Exception:
+            logger.exception("Failed to apply model tool cancellation")
+            self._out.emit_error("tool_call_settlement_failed", "the session could not cancel a function call")
+            await self._close_from_runtime("tool_call_settlement_failed")
+
     async def _send_one_model_output_event(
         self,
         model_result: dict[str, object],
@@ -1738,6 +1777,10 @@ class ModelChannel:
                     abort_prewarmed=model_result.get("abort_data_plane_request") is True,
                 )
             return close_reason, True
+        cancel_call_id = self._ctx.plugin.model_tool_cancellation(session.runtime_config, model_result)
+        if cancel_call_id is not None:
+            await self._cancel_model_tool_call(cancel_call_id)
+            return close_reason, False
         function_call = _recognized_function_call(self._ctx.plugin, model_result)
         if function_call is _INVALID_FUNCTION_CALL:
             self._out.emit_error(

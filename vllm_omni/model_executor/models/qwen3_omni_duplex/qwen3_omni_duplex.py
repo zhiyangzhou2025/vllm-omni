@@ -97,8 +97,7 @@ class Qwen3OmniDuplexForConditionalGeneration(Qwen3OmniMoeForConditionalGenerati
         for request_id in request_ids:
             self._duplex_sampling_payloads.pop(request_id, None)
             if self.model_stage == "thinker":
-                self._stage0_windows._windows.pop(request_id, None)
-                self._stage0_windows._active.pop(request_id, None)
+                self._stage0_windows.discard(request_id)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Stream the checkpoint with the code predictor's subtree kept whole.
@@ -506,10 +505,12 @@ class Qwen3OmniDuplexForConditionalGeneration(Qwen3OmniMoeForConditionalGenerati
             if row_idx < 0 or row_idx >= logits.shape[0]:
                 continue
             payload = getattr(row, "payload", None)
-            system2_result = payload.get("system2_result") if isinstance(payload, dict) else None
-            bias = payload.get(CONTROL_LOGIT_BIAS_KEY) if isinstance(payload, dict) else None
+            payload = payload if isinstance(payload, dict) else {}
             window = self._stage0_windows.window_for(
-                row.request_id, system2_result=system2_result, control_logit_bias=bias
+                row.request_id,
+                system2_result=payload.get("system2_result"),
+                system2_launch_window=payload.get("system2_launch_window"),
+                control_logit_bias=payload.get(CONTROL_LOGIT_BIAS_KEY),
             )
             if window.closed:
                 continue

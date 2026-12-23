@@ -1145,6 +1145,14 @@ for queue updates and the final validity check before delivery.
   times a pending call out; its timer callback only enqueues the call identity
   onto the session's mailbox, so the deadline decision is serialized with every
   other command instead of running inside an `asyncio` timer callback.
+  A plugin can opt in to interim output admission without settling the ledger.
+  Custom Qwen3-Omni-Duplex uses this for System 2: the session queues indexed
+  segments by call ID, commits only the final segment, and removes queue entries
+  only after a real input window is submitted. A model cancel settles a pending
+  call without advancing the foreground epoch. It discards unsubmitted segments
+  but does not change an already accepted ledger record or recall a submitted
+  window. A submitted final or reset is scoped to its launch window so it
+  cannot clear a later launch on the same Thinker request.
 - **Ordered event stream.** Because the epoch bump and every emission happen
   on one loop in program order, nothing can be emitted for an old epoch after
   its terminal event; `runner.emit()` still drops a terminal carrying a stale

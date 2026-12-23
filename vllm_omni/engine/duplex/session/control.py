@@ -622,12 +622,13 @@ class SessionControl:
                 prepared_item["name"] = call.origin.name
             if call.origin.arguments is not None:
                 prepared_item["arguments"] = call.origin.arguments
-            candidate_runtime_config = self._ctx.plugin.runtime_config_for_function_output(
+            prepared = self._ctx.plugin.prepare_function_output(
                 session.config,
                 deepcopy(dict(session.runtime_config)),
                 deepcopy(prepared_item),
                 history_len=len(session.history),
             )
+            candidate_runtime_config = prepared.runtime_config
             # Detach returned plugin-owned objects before terminal cleanup can
             # mutate or release them, while refusal is still retryable.
             if candidate_runtime_config is not None:
@@ -652,19 +653,19 @@ class SessionControl:
             self._reject_function_call_output(expiry, call_id, event_id=event_id)
             return
         # -- commit: no ``await`` past this point --
-        if not ledger.commit_accept(acceptance, epoch=epoch):
-            call = ledger.record(acceptance.call_id)
-            if call is not None and call.is_pending:
-                self._out.emit_error(
-                    "commit_aborted", "the function_call_output could not be committed", event_id=event_id
-                )
+        if prepared.settle:
+            if not ledger.commit_accept(acceptance, epoch=epoch):
+                call = ledger.record(acceptance.call_id)
+                if call is not None and call.is_pending:
+                    self._out.emit_error(
+                        "commit_aborted", "the function_call_output could not be committed", event_id=event_id
+                    )
+                    return
+                self._reject_function_call_output(ToolCallRejection.NOT_PENDING, call_id, event_id=event_id)
                 return
-            self._reject_function_call_output(ToolCallRejection.NOT_PENDING, call_id, event_id=event_id)
-            return
-        if not self._ctx.services.finalize_tool_call(acceptance.call_id):
-            # Acceptance is terminal. A failed finalize closes the session and
-            # must not acknowledge or continue an unusable prepared result.
-            return
+            if not self._ctx.services.finalize_tool_call(acceptance.call_id):
+                # A failed terminal finalize closes the session before ACK.
+                return
         # Read the continuation target inside the await-free commit, so it is
         # the turn the session is on when the result is applied -- not the turn
         # the call was emitted in. A model turn can complete while the client is
@@ -685,7 +686,7 @@ class SessionControl:
         # Tool-result admission does not finish an in-flight committed turn.
         # Its real terminal output owns response closure; the non-resumable
         # branch of maybe_continue_response is only for listen/final decisions.
-        if session.capabilities.supports_core_resumable_request:
+        if prepared.continue_response and session.capabilities.supports_core_resumable_request:
             self._ctx.services.spawn(
                 self._model.maybe_continue_response(
                     expected_epoch=epoch,
