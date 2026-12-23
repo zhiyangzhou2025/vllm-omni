@@ -21,6 +21,8 @@ PIPELINES = {
     "qwen3_omni_duplex_talker_code2wav.yaml": QWEN3_OMNI_DUPLEX_TALKER_CODE2WAV_PIPELINE,
     "qwen3_omni_duplex_custom.yaml": QWEN3_OMNI_DUPLEX_PIPELINE,
     "qwen3_omni_duplex_custom_b2.yaml": QWEN3_OMNI_DUPLEX_PIPELINE,
+    "qwen3_omni_duplex_custom_b1_graph.yaml": QWEN3_OMNI_DUPLEX_PIPELINE,
+    "qwen3_omni_duplex_custom_b2_graph.yaml": QWEN3_OMNI_DUPLEX_PIPELINE,
 }
 DEPLOY_DIR = Path(__file__).parents[4] / "vllm_omni" / "deploy"
 # The Talker is served only through the Talker+Code2Wav pair, so its own
@@ -51,6 +53,18 @@ def test_two_session_profile_sizes_all_stages_for_concurrent_history_trim() -> N
     assert [stage["max_num_seqs"] for stage in deploy["stages"]] == [2, 2, 2]
     assert deploy["enable_prefix_caching"] is False
     assert deploy["stages"][0]["async_scheduling"] is False
+
+
+@pytest.mark.parametrize(("sessions", "devices"), [(1, ["0", "0", "0"]), (2, ["1", "0", "0"])])
+def test_graph_profiles_keep_code2wav_eager(sessions: int, devices: list[str]) -> None:
+    deploy = yaml.safe_load((DEPLOY_DIR / f"qwen3_omni_duplex_custom_b{sessions}_graph.yaml").read_text())
+    stages = deploy["stages"]
+    assert deploy["duplex_session"]["max_sessions"] == sessions
+    assert [stage["max_num_seqs"] for stage in stages] == [sessions] * 3
+    assert [stage["devices"] for stage in stages] == devices
+    assert [stage["enforce_eager"] for stage in stages] == [False, False, True]
+    assert deploy["enable_prefix_caching"] is False
+    assert stages[0]["async_scheduling"] is False
 
 
 def test_both_window_protocol_stages_are_served_by_the_duplex_class() -> None:
