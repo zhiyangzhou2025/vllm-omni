@@ -320,6 +320,141 @@ def test_a_session_that_asked_for_no_voice_sends_none() -> None:
     assert "speaker" not in append
 
 
+def test_scheduler_history_trim_defers_free_until_worker_progress() -> None:
+    from vllm_omni.model_executor.models.qwen3_omni_duplex.window_kv import (
+        Qwen3OmniDuplexSchedulerWindowPolicy,
+    )
+
+    prefix = [42] * 3
+    prompt = prefix + sum((_window() for _ in range(16)), [])
+    blocks = [SimpleNamespace(block_id=i, ref_cnt=1) for i in range(11)]
+
+    class FullAttentionManager:
+        block_size = 16
+        req_to_blocks = {"req": blocks}
+        num_cached_block = {}
+
+    class BlockPool:
+        def __init__(self) -> None:
+            self.released = []
+
+        def free_blocks(self, released) -> None:
+            self.released.extend(released)
+
+    pool = BlockPool()
+    request = SimpleNamespace(
+        request_id="req",
+        num_in_flight_tokens=0,
+        num_output_placeholders=0,
+        num_computed_tokens=len(prompt),
+        num_prompt_tokens=len(prompt),
+        prompt_token_ids=prompt.copy(),
+        _all_token_ids=prompt.copy(),
+        block_hashes=[],
+        mm_features=[],
+        sampling_params=SimpleNamespace(max_tokens=8),
+    )
+    update = SimpleNamespace(
+        prompt_token_ids=[DUPLEX_TOKENS.unit_start] * AUDIO_WINDOW_PROMPT_TOKENS,
+        model_intermediate_buffer={
+            "duplex": {
+                "data_plane": True,
+                "runtime_config": {"system_prefix_token_ids": prefix},
+            }
+        },
+    )
+    scheduler = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            scheduler_config=SimpleNamespace(async_scheduling=False),
+            model_config=SimpleNamespace(max_model_len=100),
+        ),
+        max_model_len=100,
+        kv_cache_manager=SimpleNamespace(
+            enable_caching=False,
+            coordinator=SimpleNamespace(single_type_managers=[FullAttentionManager()]),
+            block_pool=pool,
+        ),
+    )
+    policy = Qwen3OmniDuplexSchedulerWindowPolicy()
+
+    assert policy.prepare_append(
+        scheduler,
+        request,
+        update,
+        segment_output_ids=[],
+        completed_terminator=None,
+    ) is None
+    assert request._duplex_trimmed_windows > 0
+    assert update.model_intermediate_buffer["duplex"]["history_trim"]["source_block_id"] >= 0
+    assert pool.released == []
+
+    policy.observe_progress(request)
+    assert pool.released
+
+
+def test_worker_history_trim_uses_mrv2_rope_state_and_kv_layout() -> None:
+    from vllm_omni.model_executor.models.qwen3_omni_duplex.qwen3_omni_duplex import (
+        Qwen3OmniDuplexForConditionalGeneration,
+    )
+
+    prefix_tokens, block_size, prompt_len = 9, 16, 26
+    cache = torch.arange(5 * 2 * block_size * 3).reshape(5, 2, block_size, 3).clone()
+    prefix = cache[0, :, :prefix_tokens, :].clone()
+    tail = cache[2, :, prefix_tokens:, :].clone()
+    positions = torch.arange(prompt_len).repeat(3, 1)
+
+    class RopeState:
+        def read_prefill_positions(self, req_index: int, length: int) -> torch.Tensor:
+            assert req_index == 4 and length == prompt_len
+            return positions
+
+        @staticmethod
+        def get_prefill_delta(req_index: int) -> int:
+            assert req_index == 4
+            return 0
+
+        def update_prefill_positions(self, req_index: int, updated: torch.Tensor, delta: int) -> None:
+            assert req_index == 4
+            positions.copy_(updated)
+            self.staged_delta = delta
+
+        def apply_staged_writes(self) -> None:
+            self.delta = self.staged_delta
+
+    trim = {
+        "source_block_id": 2,
+        "prefix_block_id": 0,
+        "prefix_tokens": prefix_tokens,
+        "block_size": block_size,
+        "trimmed_tokens": 352,
+    }
+    runner = SimpleNamespace(
+        req_states=SimpleNamespace(req_id_to_index={"req": 4}),
+        model_state=SimpleNamespace(rope_state=RopeState()),
+        kv_caches=[cache],
+    )
+    scheduled = SimpleNamespace(
+        scheduled_new_reqs=[
+            SimpleNamespace(
+                req_id="req",
+                prefill_token_ids=list(range(prompt_len)),
+                model_intermediate_buffer={"duplex": {"history_trim": trim}},
+            )
+        ]
+    )
+
+    Qwen3OmniDuplexForConditionalGeneration.apply_duplex_kv_reanchor(
+        SimpleNamespace(model_stage="thinker"), runner, scheduled
+    )
+
+    assert torch.equal(cache[0, :, :prefix_tokens, :], prefix)
+    assert torch.equal(cache[0, :, prefix_tokens:, :], tail)
+    assert positions[:, :prefix_tokens].tolist() == [list(range(prefix_tokens))] * 3
+    assert positions[:, prefix_tokens:].tolist() == [list(range(prefix_tokens + 352, prompt_len + 352))] * 3
+    assert runner.model_state.rope_state.delta == 352
+    assert "source_block_id" not in trim
+
+
 def test_audio_window_rejects_missing_audio() -> None:
     with pytest.raises(ValueError, match="audio payload"):
         build_audio_window_prompt(

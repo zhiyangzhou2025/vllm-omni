@@ -779,6 +779,60 @@ def _make_no_detok_state(output_kind: RequestOutputKind):
     return OmniRequestState(**_NO_DETOK_STATE_KWARGS, output_kind=output_kind)
 
 
+def test_duplex_trim_compacts_output_owners_once_per_cut() -> None:
+    from vllm_omni.model_executor.models.qwen3_omni_duplex.audio_window import AUDIO_WINDOW_PROMPT_TOKENS
+    from vllm_omni.model_executor.models.qwen3_omni_duplex.tokens import DUPLEX_TOKENS
+
+    state = _make_state(RequestOutputKind.DELTA)
+    prefix = list(range(9))
+    window_prompt = [DUPLEX_TOKENS.unit_start] * AUDIO_WINDOW_PROMPT_TOKENS
+    append = [DUPLEX_TOKENS.unit_end] + window_prompt
+    state.prompt_token_ids = prefix + window_prompt + append * 2
+    state.detokenizer = IncrementalDetokenizer()
+    generated = [
+        [DUPLEX_TOKENS.speak, word, DUPLEX_TOKENS.turn_eos, DUPLEX_TOKENS.unit_end]
+        for word in (100, 101, 102)
+    ]
+    state.detokenizer.token_ids = generated[0] + generated[1] + generated[2]
+    state.sent_tokens_offset = 12
+    state.mm_accumulated.tensors = {
+        "hidden_states.layer_0": torch.arange(47).reshape(47, 1),
+        "embed.tts_bos": torch.arange(6).reshape(6, 1),
+    }
+
+    first = {"qwen3_duplex_history_trim": torch.tensor([9, 13, 1])}
+    state.add_multimodal_tensor(first, mm_type=LATENT)
+    state.add_multimodal_tensor(first, mm_type=LATENT)
+    assert state.prompt_token_ids == prefix + window_prompt + append
+    assert state.detokenizer.output_token_ids == generated[1] + generated[2]
+    assert state.sent_tokens_offset == 8
+    assert state.mm_accumulated.tensors["hidden_states.layer_0"][:, 0].tolist() == list(range(9)) + list(range(22, 47))
+
+    second = {"qwen3_duplex_history_trim": torch.tensor([9, 26, 2])}
+    state.add_multimodal_tensor(second, mm_type=LATENT)
+    assert state.prompt_token_ids == prefix + window_prompt
+    assert state.detokenizer.output_token_ids == generated[2]
+    assert state.sent_tokens_offset == 4
+    assert state.mm_accumulated.tensors["hidden_states.layer_0"][:, 0].tolist() == list(range(9)) + list(range(35, 47))
+    assert state.mm_accumulated.tensors["embed.tts_bos"][:, 0].tolist() == [5]
+    assert state.mm_accumulated.get("duplex_history_window_base").tolist() == [2]
+    assert "qwen3_duplex_history_trim" not in state.mm_accumulated
+
+
+def test_duplex_trim_requires_consistent_closed_output_window() -> None:
+    from vllm_omni.model_executor.models.qwen3_omni_duplex.tokens import DUPLEX_TOKENS
+    from vllm_omni.model_executor.models.qwen3_omni_duplex.window_kv import compact_output_history
+
+    state = _make_state(RequestOutputKind.CUMULATIVE)
+    state.prompt_token_ids = list(range(12))
+    state.detokenizer = IncrementalDetokenizer()
+    state.detokenizer.prompt_len = 0
+    state.detokenizer.token_ids = [DUPLEX_TOKENS.speak]
+    state.mm_accumulated.tensors["hidden_states.layer_0"] = torch.arange(16).reshape(16, 1)
+    with pytest.raises(ValueError, match="exceeds prompt or output token history"):
+        compact_output_history(state, torch.tensor([9, 4, 1]))
+
+
 def test_token_id_delta_retains_ids_and_latents_until_final_consolidation(mocker):
     state = _make_state(RequestOutputKind.DELTA)
     state.detokenizer = mocker.MagicMock(

@@ -200,6 +200,11 @@ class OmniRequestState(RequestState):
         """
         if payload is None:
             return
+        if isinstance(payload, dict) and "qwen3_duplex_history_trim" in payload:
+            from vllm_omni.model_executor.models.qwen3_omni_duplex.window_kv import compact_output_history
+
+            payload = dict(payload)
+            compact_output_history(self, payload.pop("qwen3_duplex_history_trim"))
         try:
             if mm_type:
                 self.mm_type = mm_type.lower()

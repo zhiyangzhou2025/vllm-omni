@@ -40,6 +40,10 @@ _ARCH = "Qwen3OmniMoeForConditionalGeneration"
 # Stage 0 replaces audio-window placeholders and constrains sampling to the
 # protocol, and Stage 1 reads its rows back off the Thinker prompt.
 _DUPLEX_ARCH = "Qwen3OmniDuplexForConditionalGeneration"
+_QWEN_WINDOW_POLICY = (
+    "vllm_omni.model_executor.models.qwen3_omni_duplex.window_kv."
+    "Qwen3OmniDuplexSchedulerWindowPolicy"
+)
 # ``codec_eos``. Shared with the non-duplex Talker stage.
 _CODEC_EOS_TOKEN_ID = 2150
 
@@ -62,6 +66,7 @@ def _stage(
     async_chunk_process_next_stage_input_func: str | None = None,
     requires_full_payload_input: bool = False,
     recompute_preemption: Literal["allow", "fail"] = "allow",
+    scheduler_window_policy: str | None = None,
 ) -> StagePipelineConfig:
     return StagePipelineConfig(
         stage_id=stage_id,
@@ -83,6 +88,7 @@ def _stage(
         async_chunk_process_next_stage_input_func=async_chunk_process_next_stage_input_func,
         requires_full_payload_input=requires_full_payload_input,
         recompute_preemption=recompute_preemption,
+        scheduler_window_policy=scheduler_window_policy,
         supports_duplex_mrv2=bool(input_sources),
     )
 
@@ -101,6 +107,7 @@ QWEN3_OMNI_DUPLEX_THINKER_PIPELINE = PipelineConfig(
             owns_tokenizer=True,
             requires_multimodal_data=True,
             hf_config_name="thinker_config",
+            scheduler_window_policy=_QWEN_WINDOW_POLICY,
         ),
     ),
 )
@@ -192,6 +199,7 @@ QWEN3_OMNI_DUPLEX_PIPELINE = PipelineConfig(
             owns_tokenizer=True,
             requires_multimodal_data=True,
             hf_config_name="thinker_config",
+            scheduler_window_policy=_QWEN_WINDOW_POLICY,
         ),
         # The Talker is fed by the duplex processor, which turns one closed speak
         # window into the turn's next step. There is no connector into it, so it

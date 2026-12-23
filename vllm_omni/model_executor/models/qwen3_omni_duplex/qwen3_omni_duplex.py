@@ -14,6 +14,7 @@ from collections.abc import Iterable, Iterator, Mapping
 from typing import Any
 
 import torch
+from vllm.logger import init_logger
 
 from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import (
     Qwen3OmniMoeForConditionalGeneration,
@@ -42,6 +43,8 @@ from vllm_omni.model_executor.models.qwen3_omni_duplex.tokens import (
     CLONE_SPEAKER_NAME,
     DUPLEX_TOKEN_IDS,
 )
+
+logger = init_logger(__name__)
 
 # Stands in for every text token when asking a window what its phase allows.
 # Any id outside the protocol set works; the window never reads its value.
@@ -86,6 +89,65 @@ class Qwen3OmniDuplexForConditionalGeneration(Qwen3OmniMoeForConditionalGenerati
 
             return Qwen3OmniDuplexTalkerState(vllm_config, self, encoder_cache, device)
         return super().create_omni_model_state(vllm_config, encoder_cache, device)
+
+    def apply_duplex_kv_reanchor(self, runner: Any, scheduler_output: Any = None) -> None:
+        """Copy a trimmed prompt's retained KV tail and restore absolute MRoPE positions."""
+        if self.model_stage != "thinker" or scheduler_output is None:
+            return
+
+        req_states = getattr(runner, "req_states", None)
+        req_id_to_index = getattr(req_states, "req_id_to_index", {})
+        model_state = getattr(runner, "model_state", None)
+        rope_state = getattr(model_state, "rope_state", None)
+        for new_request in getattr(scheduler_output, "scheduled_new_reqs", ()):
+            req_id = new_request.req_id
+            model_buffer = getattr(new_request, "model_intermediate_buffer", None)
+            duplex = model_buffer.get("duplex") if isinstance(model_buffer, dict) else None
+            trim = duplex.get("history_trim") if isinstance(duplex, dict) else None
+            if not isinstance(trim, dict):
+                continue
+
+            req_index = req_id_to_index.get(req_id)
+            if req_index is None or rope_state is None:
+                raise ValueError(f"Qwen3-Omni-Duplex history trim lost request slot for {req_id}")
+            prompt_len = len(new_request.prefill_token_ids)
+            prefix_tokens = int(trim["prefix_tokens"])
+            cumulative_trim = int(trim["trimmed_tokens"])
+            if not 0 <= prefix_tokens < prompt_len or cumulative_trim < 0:
+                raise ValueError("Qwen3-Omni-Duplex history trim has invalid MRoPE bounds")
+
+            if "source_block_id" in trim:
+                block_size = int(trim["block_size"])
+                source = int(trim["source_block_id"])
+                target = int(trim["prefix_block_id"])
+                caches = list(getattr(runner, "kv_caches", ()) or ())
+                if not caches or any(cache.ndim != 4 or cache.shape[2] != block_size for cache in caches):
+                    raise ValueError("Qwen3-Omni-Duplex history trim requires uniform full-attention KV pages")
+                for cache in caches:
+                    cache[target, :, prefix_tokens:block_size, :].copy_(
+                        cache[source, :, prefix_tokens:block_size, :]
+                    )
+
+            # MRv2 stores staged MRoPE positions and the decode delta in
+            # RopeState, not on a per-request object. Shift the compacted prompt
+            # back to its original absolute positions before its first forward.
+            positions = rope_state.read_prefill_positions(req_index, prompt_len).clone()
+            positions[:, prefix_tokens:] += cumulative_trim
+            delta = rope_state.get_prefill_delta(req_index) + cumulative_trim
+            rope_state.update_prefill_positions(req_index, positions, delta)
+            # `update_prefill_positions` stages the decode delta in UVA-backed
+            # host memory; publish it before the attention kernel reads RoPE state.
+            rope_state.apply_staged_writes()
+            if "source_block_id" in trim:
+                logger.info(
+                    "Qwen duplex reanchor request=%s source=%d caches=%d prefix=%d delta=%d",
+                    req_id,
+                    trim.pop("source_block_id"),
+                    len(caches),
+                    prefix_tokens,
+                    delta,
+                )
+                trim.pop("prefix_block_id")
 
     def _make_thinker_sampler(self, sampler: Any) -> tuple[Qwen3OmniDuplexThinkerSampler, None]:
         return Qwen3OmniDuplexThinkerSampler(sampler, self), None

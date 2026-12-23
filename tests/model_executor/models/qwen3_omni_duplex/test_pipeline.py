@@ -13,6 +13,8 @@ from vllm_omni.model_executor.models.qwen3_omni_duplex.pipeline import (
     QWEN3_OMNI_DUPLEX_THINKER_PIPELINE,
 )
 
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
 CODEC_EOS_TOKEN_ID = 2150
 PIPELINES = {
     "qwen3_omni_duplex_thinker.yaml": QWEN3_OMNI_DUPLEX_THINKER_PIPELINE,
@@ -126,3 +128,10 @@ def test_the_thinker_stage_keeps_its_own_settings() -> None:
     assert stage.sampling_constraints == {"detokenize": True}
     assert stage.recompute_preemption == "fail"
     assert stage.requires_full_payload_input is False
+    assert stage.scheduler_window_policy == (
+        "vllm_omni.model_executor.models.qwen3_omni_duplex.window_kv."
+        "Qwen3OmniDuplexSchedulerWindowPolicy"
+    )
+    thinker, talker, code2wav = QWEN3_OMNI_DUPLEX_PIPELINE.stages
+    assert thinker.scheduler_window_policy == stage.scheduler_window_policy
+    assert talker.scheduler_window_policy is code2wav.scheduler_window_policy is None

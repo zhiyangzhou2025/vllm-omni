@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import torch
 from vllm.config import SchedulerConfig, VllmConfig
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -250,6 +251,29 @@ def test_output_helper_preserves_required_nan_counter_default():
 
     assert output.num_nans_in_logits == 0
     assert output.segment_generation is None
+
+
+def test_output_helper_forwards_qwen_window_trim_marker_once():
+    scheduler = _Scheduler()
+    update = (2, {"qwen3_duplex_history_trim": torch.tensor([9, 352, 2])})
+    request = SimpleNamespace(
+        request_id="req-trim",
+        trace_headers=None,
+        take_events=lambda: [],
+        _omni_segment_generation=2,
+        _omni_window_output_update=update,
+    )
+
+    previous = scheduler._make_omni_engine_output(request, new_token_ids=[1], segment_generation=1)
+    assert previous.multimodal_output is None
+    assert request._omni_window_output_update is update
+
+    payload = {"latent": torch.zeros(1)}
+    output = scheduler._make_omni_engine_output(request, new_token_ids=[2], multimodal_output=payload)
+    assert output.multimodal_output["qwen3_duplex_history_trim"].tolist() == [9, 352, 2]
+    assert output.multimodal_output["latent"] is payload["latent"]
+    assert "qwen3_duplex_history_trim" not in payload
+    assert scheduler._make_omni_engine_output(request, new_token_ids=[3]).multimodal_output is None
 
 
 def test_output_helper_copies_request_segment_generation():

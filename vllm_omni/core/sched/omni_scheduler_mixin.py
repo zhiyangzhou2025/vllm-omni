@@ -1311,6 +1311,15 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             if not isinstance(raw_generation, bool) and isinstance(raw_generation, int):
                 segment_generation = raw_generation
 
+        # A queued append can commit a trim while the previous segment's
+        # terminal output is still being built. Notify only the new segment.
+        window_update = getattr(request, "_omni_window_output_update", None)
+        if window_update is not None and error is None:
+            window_generation, payload = window_update
+            if segment_generation == window_generation:
+                multimodal_output = {**(multimodal_output or {}), **payload}
+                request._omni_window_output_update = None
+
         return OmniEngineCoreOutput(
             request_id=request.request_id,
             new_token_ids=new_token_ids,
