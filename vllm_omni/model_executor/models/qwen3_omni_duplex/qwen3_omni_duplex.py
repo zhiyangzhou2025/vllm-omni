@@ -33,6 +33,7 @@ from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.sampling import (
 from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.talker_row import (
     BOOTSTRAP_ROWS,
     audio_row_mask,
+    restore_talker_rows,
 )
 from vllm_omni.model_executor.models.qwen3_omni_duplex.mrv2_sampler import (
     Qwen3OmniDuplexTalkerSampler,
@@ -54,9 +55,6 @@ _TEXT_PROBE_TOKEN_ID = 0
 # call. Its subtree under the checkpoint's own naming.
 _CODE_PREDICTOR_PREFIX = "talker.code_predictor."
 
-# The stage input processor ships the Thinker's rows as lists, and names the
-# dtype each list rebuilds as under this key of the Talker's payload.
-_TRANSPORT_DTYPES_KEY = "duplex_transport_dtypes"
 # The processor numbers the windows of one turn, and records under this key the
 # last one whose text the Talker already queued.
 _WINDOW_KEY = "duplex_talker_window"
@@ -444,13 +442,7 @@ class Qwen3OmniDuplexForConditionalGeneration(Qwen3OmniMoeForConditionalGenerati
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, object]]:
         """Use MRv2's native MTP cache for both decode and continuation."""
 
-        dtypes = info.get(_TRANSPORT_DTYPES_KEY)
-        if isinstance(dtypes, Mapping):
-            for dotted, dtype_name in dtypes.items():
-                top, key = str(dotted).split(".", 1)
-                sub = info.get(top)
-                if isinstance(sub, dict) and isinstance(sub.get(key), list):
-                    sub[key] = torch.tensor(sub[key], dtype=getattr(torch, dtype_name))
+        restore_talker_rows(info)
         req_id = info.get("req_id")
         duplex = info.get("duplex")
         if isinstance(req_id, str) and isinstance(duplex, Mapping) and isinstance(payload := duplex.get("payload"), Mapping):

@@ -24,6 +24,7 @@ both sides of that substitution.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import torch
@@ -59,6 +60,26 @@ class FrameBudget:
 
 
 SYSTEM_AUDIO_SPANS_KEY = "system_audio_spans"
+TRANSPORT_DTYPES_KEY = "duplex_transport_dtypes"
+
+
+def restore_talker_rows(info: Mapping[str, object]) -> None:
+    """还原轮首二进制历史和小型列表，已还原的张量保持不变。"""
+    dtypes = info.get(TRANSPORT_DTYPES_KEY)
+    if not isinstance(dtypes, Mapping):
+        return
+    for dotted, dtype_name in dtypes.items():
+        top, key = dotted.split(".", 1)
+        sub = info.get(top)
+        if not isinstance(sub, dict):
+            continue
+        value = sub.get(key)
+        if isinstance(value, dict):
+            # 使用独立、可写的存储，避免引用传输缓冲区或改变 bf16 位模式。
+            data = torch.frombuffer(bytearray(value["data"]), dtype=torch.uint8)
+            sub[key] = data.view(getattr(torch, dtype_name)).reshape(value["shape"])
+        elif isinstance(value, list):
+            sub[key] = torch.tensor(value, dtype=getattr(torch, dtype_name))
 
 
 def audio_row_mask(input_ids: torch.Tensor) -> torch.Tensor:

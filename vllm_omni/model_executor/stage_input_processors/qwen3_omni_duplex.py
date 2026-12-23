@@ -34,7 +34,11 @@ import torch
 from vllm.logger import init_logger
 
 from vllm_omni.inputs.data import OmniTokensPrompt
-from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.talker_row import BOOTSTRAP_ROWS, SYSTEM_AUDIO_SPANS_KEY
+from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.talker_row import (
+    BOOTSTRAP_ROWS,
+    SYSTEM_AUDIO_SPANS_KEY,
+    TRANSPORT_DTYPES_KEY,
+)
 from vllm_omni.model_executor.models.qwen3_omni_duplex.stage0 import (
     AUDIO_WINDOW_PROMPT_TOKENS,
     trimmed_prompt_tokens,
@@ -50,9 +54,6 @@ TURN_START_KEY = "duplex_talker_turn_start"
 WINDOW_KEY = "duplex_talker_window"
 APPENDED_KEY = "duplex_talker_appended"
 APPEND_KEY = "duplex_talker_append"
-# Tensors cross the stage boundary as nested lists; this maps ``"top.key"`` to
-# the dtype the Talker rebuilds them with.
-TRANSPORT_DTYPES_KEY = "duplex_transport_dtypes"
 
 # The Thinker layer whose input embeddings feed the Talker's text rows, and the
 # one whose output projects the acoustic rows (``accept_hidden_layer``).
@@ -125,12 +126,19 @@ def _duplex_payload(streaming_context: Any) -> tuple[dict[str, Any], dict[str, A
 
 
 def _to_transport(buffer: dict[str, Any]) -> dict[str, Any]:
-    """Replace every tensor under ``embed`` / ``hidden_states`` with a list."""
+    """轮首历史按原始字节传输，避免为每个元素创建 Python 对象。"""
     dtypes: dict[str, str] = {}
     for top in ("embed", "hidden_states"):
         for key, value in buffer.get(top, {}).items():
-            dtypes[f"{top}.{key}"] = str(value.dtype).removeprefix("torch.")
-            buffer[top][key] = value.tolist()
+            field = f"{top}.{key}"
+            dtypes[field] = str(value.dtype).removeprefix("torch.")
+            if field in ("embed.prefill", "hidden_states.output"):
+                buffer[top][key] = {
+                    "data": value.contiguous().view(torch.uint8).numpy().tobytes(),
+                    "shape": list(value.shape),
+                }
+            else:
+                buffer[top][key] = value.tolist()
     buffer[TRANSPORT_DTYPES_KEY] = dtypes
     return buffer
 

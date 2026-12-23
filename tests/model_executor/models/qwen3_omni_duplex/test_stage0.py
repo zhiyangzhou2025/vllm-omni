@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from vllm_omni.engine.duplex.contracts import DuplexFence
-from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.talker_row import audio_row_mask
+from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.talker_row import audio_row_mask, restore_talker_rows
 from vllm_omni.model_executor.models.qwen3_omni_duplex.stage0 import (
     AUDIO_WINDOW_PROMPT_TOKENS,
     TOOL_BLOCK_END,
@@ -111,6 +111,31 @@ def _thinker_output(token_ids: list[int], prompt: list[int], n_rows: int, **mark
     )
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_turn_history_round_trips_as_bytes(dtype: torch.dtype) -> None:
+    import msgspec
+
+    window = [DUPLEX_TOKENS.speak, 101, DUPLEX_TOKENS.unit_end]
+    output = _thinker_output(window, list(range(9)) + _US, 20)
+    layers = output.multimodal_output["hidden_states"]["layers"]
+    layers[0] = layers[0].to(dtype)
+    layers[24] = -layers[24].to(dtype)
+    buffer = msgspec.msgpack.decode(msgspec.msgpack.encode(_talker_buffer(output)))
+    assert isinstance(buffer["embed"]["prefill"]["data"], bytes)
+    assert isinstance(buffer["hidden_states"]["output"]["data"], bytes)
+    assert isinstance(buffer["embed"]["tts_bos"], list)
+
+    restore_talker_rows(buffer)
+    restore_talker_rows(buffer)
+    for actual, expected in [
+        (buffer["embed"]["prefill"], layers[0]),
+        (buffer["hidden_states"]["output"], layers[24][:18]),
+    ]:
+        assert actual.dtype == expected.dtype
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+    assert torch.equal(buffer["embed"]["tts_bos"], output.multimodal_output["embed"]["tts_bos"])
+
+
 def test_thinker2talker_keeps_tool_block_rows_out_of_the_talker_context() -> None:
     prefix = list(range(9))
     first = [DUPLEX_TOKENS.speak, DUPLEX_TOKENS.launch, 100, DUPLEX_TOKENS.unit_end]
@@ -124,8 +149,9 @@ def test_thinker2talker_keeps_tool_block_rows_out_of_the_talker_context() -> Non
     assert buffer["ids"]["prompt"] == talker_prompt
     context_rows = [*range(18), 21, *range(29, 38)]
     rows = torch.arange(41 * 2, dtype=torch.float32).reshape(41, 2)
-    assert buffer["hidden_states"]["output"] == rows[context_rows].tolist()
-    assert buffer["embed"]["prefill"] == rows[[*context_rows, 38, 39, 40]].tolist()
+    restore_talker_rows(buffer)
+    assert torch.equal(buffer["hidden_states"]["output"], rows[context_rows])
+    assert torch.equal(buffer["embed"]["prefill"], rows[[*context_rows, 38, 39, 40]])
     assert int(audio_row_mask(torch.tensor(talker_prompt)).sum()) == 12
 
 
@@ -191,7 +217,8 @@ def test_thinker2talker_applies_cumulative_trim_to_tokens_rows_and_prompt() -> N
     assert output.prompt_token_ids == list(range(9)) + list(range(19, 28))
     assert output.outputs[0].cumulative_token_ids == first + current
     assert result["model_intermediate_buffer"]["ids"]["prompt"] == list(range(9)) + list(range(19, 28))
-    assert result["model_intermediate_buffer"]["hidden_states"]["output"] == rows[:18].tolist()
+    restore_talker_rows(result["model_intermediate_buffer"])
+    assert torch.equal(result["model_intermediate_buffer"]["hidden_states"]["output"], rows[:18])
 
 
 def test_thinker2talker_accepts_owner_compacted_windows_and_prompt() -> None:
@@ -213,7 +240,8 @@ def test_thinker2talker_accepts_owner_compacted_windows_and_prompt() -> None:
     result = thinker2talker([output], _streaming_context=context)[0]
 
     assert result["model_intermediate_buffer"]["ids"]["prompt"] == list(range(18))
-    assert result["model_intermediate_buffer"]["hidden_states"]["output"] == rows[:18].tolist()
+    restore_talker_rows(result["model_intermediate_buffer"])
+    assert torch.equal(result["model_intermediate_buffer"]["hidden_states"]["output"], rows[:18])
 
 
 @pytest.mark.parametrize(
@@ -253,7 +281,9 @@ def test_thinker2talker_hands_the_talker_only_tokens_from_speak_on(signal: list[
     context_rows = prefix_len + AUDIO_WINDOW_PROMPT_TOKENS
     start = forward(first, first_rows)
     assert start["ids"]["all"] == list(range(context_rows)) + first[speak_at:-1]
-    assert start["embed"]["prefill"] == rows[:context_rows].tolist() + rows[context_rows + speak_at : first_rows].tolist()
+    restore_talker_rows(start)
+    expected = torch.cat([rows[:context_rows], rows[context_rows + speak_at : first_rows]])
+    assert torch.equal(start["embed"]["prefill"], expected)
 
     append = forward(first + second, total_rows)
     second_start = first_rows + 1 + AUDIO_WINDOW_PROMPT_TOKENS
