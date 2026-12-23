@@ -20,6 +20,7 @@ PIPELINES = {
     "qwen3_omni_duplex_thinker.yaml": QWEN3_OMNI_DUPLEX_THINKER_PIPELINE,
     "qwen3_omni_duplex_talker_code2wav.yaml": QWEN3_OMNI_DUPLEX_TALKER_CODE2WAV_PIPELINE,
     "qwen3_omni_duplex_custom.yaml": QWEN3_OMNI_DUPLEX_PIPELINE,
+    "qwen3_omni_duplex_custom_b2.yaml": QWEN3_OMNI_DUPLEX_PIPELINE,
 }
 DEPLOY_DIR = Path(__file__).parents[4] / "vllm_omni" / "deploy"
 # The Talker is served only through the Talker+Code2Wav pair, so its own
@@ -42,6 +43,14 @@ def test_each_debugging_topology_numbers_its_stages_from_zero(name: str) -> None
         assert deploy["pipeline"] == pipeline.model_type
         assert deploy["session_mode"] == "duplex"
         assert [int(stage["stage_id"]) for stage in deploy["stages"]] == list(range(len(pipeline.stages)))
+
+
+def test_two_session_profile_sizes_all_stages_for_concurrent_history_trim() -> None:
+    deploy = yaml.safe_load((DEPLOY_DIR / "qwen3_omni_duplex_custom_b2.yaml").read_text())
+    assert deploy["duplex_session"]["max_sessions"] == 2
+    assert [stage["max_num_seqs"] for stage in deploy["stages"]] == [2, 2, 2]
+    assert deploy["enable_prefix_caching"] is False
+    assert deploy["stages"][0]["async_scheduling"] is False
 
 
 def test_both_window_protocol_stages_are_served_by_the_duplex_class() -> None:
