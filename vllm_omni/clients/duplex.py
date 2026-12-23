@@ -65,7 +65,7 @@ from vllm_omni.clients.utils import (
 #: Errors about one tool call. The session carries on, so a consumer waiting on
 #: the response path must not fail; they stay visible through ``events()``.
 _TOOL_CALL_ERROR_CODES = frozenset(
-    {"tool_result_timeout", "invalid_function_call_output", "invalid_function_call_cancel"}
+    {"tool_result_timeout", "invalid_function_call_output", "invalid_function_call_cancel", "function_response_backlog"}
 )
 
 __all__ = [
@@ -931,6 +931,40 @@ class DuplexClientBase(ABC):
                 "item": {"type": "function_call_output", "call_id": call_id, "output": output},
             }
         )
+
+    async def submit_function_call_output(self, call_id: str, output: str, *, timeout_s: float = 10.0) -> None:
+        """Send one result and wait for its admission, not its use by the model.
+
+        A protocol error identifies a rejection. A timeout or transport error
+        leaves admission uncertain; this method does not resend the item.
+        """
+        request_id = f"evt_{uuid4().hex}"
+        item_id = f"item_{uuid4().hex}"
+        queue = self._add_subscriber()
+        try:
+            async with asyncio.timeout(timeout_s):
+                await self.send(
+                    {
+                        "type": "conversation.item.create",
+                        "event_id": request_id,
+                        "item": {"id": item_id, "type": "function_call_output", "call_id": call_id, "output": output},
+                    }
+                )
+                while True:
+                    event = await queue.get()
+                    if isinstance(event, _ClosedMarker):
+                        raise DuplexSessionClosedError(event.reason)
+                    if isinstance(event, ErrorEvent) and event.related_event_id == request_id:
+                        raise event.to_exception()
+                    if event.type != "conversation.item.created":
+                        continue
+                    item = event.raw.get("item")
+                    if isinstance(item, dict) and item.get("id") == item_id:
+                        return
+        except asyncio.TimeoutError as exc:
+            raise DuplexConnectionError(f"timed out waiting for admission of function result {item_id}") from exc
+        finally:
+            self._remove_subscriber(queue)
 
     async def cancel_function_call(self, call_id: str, reason: str = "cancelled") -> None:
         """End one pending function call; ``reason="failed"`` reports a failed tool."""

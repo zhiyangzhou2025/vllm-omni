@@ -12,18 +12,34 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from contextlib import aclosing
+from dataclasses import dataclass
 
 from vllm.logger import init_logger
 
-from vllm_omni.clients.duplex import DuplexClientBase, DuplexClientError, DuplexEvent
+from vllm_omni.clients.duplex import DuplexClientBase, DuplexClientError, DuplexEvent, DuplexProtocolError
 
-__all__ = ["DuplexToolRunner", "ToolHandler", "function_call_session_defaults"]
+__all__ = ["DuplexToolRunner", "System2Handler", "System2Result", "ToolHandler", "function_call_session_defaults"]
 
 logger = init_logger(__name__)
 
+_SYSTEM2_BACKLOG_RETRIES = 8
+_SYSTEM2_BACKLOG_RETRY_INTERVAL_S = 0.48
+
 #: Takes the decoded call arguments and returns the output the model will see.
 ToolHandler = Callable[[dict[str, object]], Awaitable[str]]
+
+
+@dataclass(frozen=True, slots=True)
+class System2Result:
+    """One System 2 segment. Exactly one yielded result must be final."""
+
+    content: str
+    final: bool = False
+
+
+System2Handler = Callable[[dict[str, object]], AsyncGenerator[System2Result, None]]
 
 
 def function_call_session_defaults() -> dict[str, object]:
@@ -38,7 +54,7 @@ def function_call_session_defaults() -> dict[str, object]:
 class DuplexToolRunner:
     """Execute function calls from one client's event stream."""
 
-    def __init__(self, client: DuplexClientBase, handlers: Mapping[str, ToolHandler]) -> None:
+    def __init__(self, client: DuplexClientBase, handlers: Mapping[str, ToolHandler | System2Handler]) -> None:
         self._client = client
         self._handlers = dict(handlers)
         #: Every running tool, including a settled one still finishing its
@@ -153,9 +169,26 @@ class DuplexToolRunner:
             decoded = json.loads(arguments) if isinstance(arguments, str) and arguments else {}
             if not isinstance(decoded, dict):
                 raise TypeError("tool arguments must be a JSON object")
-            output = await handler(decoded)
+            capabilities = self._client.session_info.get("capabilities")
+            system2 = (
+                name == "system2_launch"
+                and isinstance(capabilities, dict)
+                and capabilities.get("tool_mode") == "system2_control"
+            )
+            result = handler(decoded)
+            if isinstance(result, AsyncGenerator):
+                async with aclosing(result) as segments:
+                    if not system2:
+                        raise TypeError("only System 2 handlers may yield multiple results")
+                    await self._stream_system2(call_id, segments)
+                return
+            output = await result
             if not isinstance(output, str):
                 raise TypeError(f"tool {name!r} must return a string, got {type(output).__name__}")
+            if system2:
+                if call_id not in self._settled:
+                    await self._deliver_system2(call_id, 0, System2Result(output, final=True))
+                return
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -168,6 +201,38 @@ class DuplexToolRunner:
         if call_id in self._settled:
             return
         await self._deliver_result(call_id, output)
+
+    async def _stream_system2(self, call_id: str, segments: AsyncGenerator[System2Result, None]) -> None:
+        index = 0
+        async for segment in segments:
+            if call_id in self._settled:
+                return
+            if not isinstance(segment, System2Result):
+                raise TypeError("a System 2 handler must yield System2Result")
+            accepted = await self._deliver_system2(call_id, index, segment)
+            if not accepted or segment.final or call_id in self._settled:
+                return
+            index += 1
+        raise ValueError("a System 2 handler ended without a final result")
+
+    async def _deliver_system2(self, call_id: str, index: int, segment: System2Result) -> bool:
+        payload = json.dumps({"result_index": index, "content": segment.content, "final": segment.final})
+        # Retry only a confirmed refusal, never an ambiguous delivery. Drainage
+        # depends on the application's concurrent stream of real input windows.
+        remaining = _SYSTEM2_BACKLOG_RETRIES
+        while call_id not in self._settled:
+            try:
+                await self._client.submit_function_call_output(call_id, payload)
+                return True
+            except DuplexClientError as exc:
+                if isinstance(exc, DuplexProtocolError) and exc.code == "function_response_backlog" and remaining:
+                    remaining -= 1
+                    await asyncio.sleep(_SYSTEM2_BACKLOG_RETRY_INTERVAL_S)
+                else:
+                    self.delivery_errors[call_id] = exc
+                    logger.warning("System 2 result %s/%d was not confirmed: %s", call_id, index, exc)
+                    return False
+        return False
 
     def _note_playback(self, response_id: str, details: object) -> None:
         if self._client.session_info.get("playback_commit_policy") != "ack_only" or not isinstance(details, dict):

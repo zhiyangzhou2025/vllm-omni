@@ -11,8 +11,8 @@ import json
 import pytest
 
 from tests.clients.test_duplex_client import SESSION_CLOSED, SESSION_CREATED, FakeSocket, make_client
-from vllm_omni.clients.duplex import wrap_event
-from vllm_omni.clients.tool_calls import DuplexToolRunner, function_call_session_defaults
+from vllm_omni.clients.duplex import DuplexConnectionError, wrap_event
+from vllm_omni.clients.tool_calls import DuplexToolRunner, System2Result, function_call_session_defaults
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -56,6 +56,144 @@ async def run_with(sock: FakeSocket, handlers, body) -> None:
         await settle()
         sock.feed(SESSION_CLOSED)
         await asyncio.wait_for(task, 2)
+
+
+def system2_socket():
+    sock = FakeSocket()
+    created = session_with("automatic")
+    created["session"]["capabilities"]["tool_mode"] = "system2_control"
+    sock.feed(created)
+    return sock
+
+
+async def submission(sock, index):
+    async def next_item():
+        while len(items := sent(sock, "conversation.item.create")) <= index:
+            await asyncio.sleep(0.005)
+        return items[index]
+
+    return await asyncio.wait_for(next_item(), 2)
+
+
+def acknowledge(sock, request):
+    sock.feed({"type": "conversation.item.created", "item": request["item"]})
+
+
+@pytest.mark.asyncio
+async def test_system2_stream_waits_for_admission_and_retries_only_backlog():
+    sock = system2_socket()
+    yielded = []
+    closed = asyncio.Event()
+
+    async def background(arguments):
+        assert arguments == {"generation_id": "call_a"}
+        try:
+            yielded.append(0)
+            yield System2Result("first")
+            yielded.append(1)
+            yield System2Result("last", final=True)
+            pytest.fail("an accepted final must end the generator")
+        finally:
+            closed.set()
+
+    async def body():
+        sock.feed(call_event(name="system2_launch", arguments='{"generation_id":"call_a"}'))
+        first = await submission(sock, 0)
+        assert yielded == [0]
+        sock.feed({"type": "conversation.item.created", "item": {**first["item"], "id": "unrelated"}})
+        sock.feed({"type": "error", "error": {"code": "unrelated", "message": "unrelated", "event_id": "unrelated"}})
+        await settle()
+        assert yielded == [0]
+        sock.feed({"type": "error", "error": {
+            "code": "function_response_backlog", "message": "full", "event_id": first["event_id"],
+        }})
+        retry = await submission(sock, 1)
+        assert retry["event_id"] != first["event_id"]
+        assert retry["item"]["id"] != first["item"]["id"]
+        assert retry["item"]["output"] == first["item"]["output"]
+        assert yielded == [0]
+        acknowledge(sock, retry)
+        final = await submission(sock, 2)
+        assert final["item"]["call_id"] == retry["item"]["call_id"] == "call_a"
+        assert json.loads(retry["item"]["output"]) == {"result_index": 0, "content": "first", "final": False}
+        assert json.loads(final["item"]["output"]) == {"result_index": 1, "content": "last", "final": True}
+        acknowledge(sock, final)
+        await asyncio.wait_for(closed.wait(), 2)
+
+    await run_with(sock, {"system2_launch": background}, body)
+    assert len(sent(sock, "conversation.item.create")) == 3
+    assert not sent(sock, "response.create") and not sent(sock, "function_call.cancel")
+
+
+@pytest.mark.asyncio
+async def test_system2_model_cancel_stops_waiting_for_ack_and_closes_generator():
+    sock = system2_socket()
+    closed = asyncio.Event()
+
+    async def background(_arguments):
+        try:
+            yield System2Result("first")
+            pytest.fail("a cancelled generator must not request another result")
+        finally:
+            closed.set()
+
+    async def body():
+        sock.feed(call_event(name="system2_launch"))
+        first = await submission(sock, 0)
+        event = settled_event()
+        event["event"].update(state="cancelled", reason="model_cancelled")
+        sock.feed(event)
+        await asyncio.wait_for(closed.wait(), 2)
+        acknowledge(sock, first)
+
+    await run_with(sock, {"system2_launch": background}, body)
+    assert len(sent(sock, "conversation.item.create")) == 1
+    assert not sent(sock, "function_call.cancel")
+
+
+@pytest.mark.asyncio
+async def test_system2_string_handler_sends_one_final_segment():
+    sock = system2_socket()
+
+    async def background(_arguments):
+        return "done"
+
+    async def body():
+        sock.feed(call_event(name="system2_launch"))
+        result = await submission(sock, 0)
+        assert json.loads(result["item"]["output"]) == {"result_index": 0, "content": "done", "final": True}
+        acknowledge(sock, result)
+
+    await run_with(sock, {"system2_launch": background}, body)
+    assert len(sent(sock, "conversation.item.create")) == 1
+    assert not sent(sock, "response.create")
+
+
+@pytest.mark.asyncio
+async def test_system2_generator_without_final_is_reported_as_failed():
+    sock = system2_socket()
+
+    async def background(_arguments):
+        yield System2Result("first")
+
+    async def body():
+        sock.feed(call_event(name="system2_launch"))
+        acknowledge(sock, await submission(sock, 0))
+
+    await run_with(sock, {"system2_launch": background}, body)
+    assert len(sent(sock, "conversation.item.create")) == 1
+    assert [e["reason"] for e in sent(sock, "function_call.cancel")] == ["failed"]
+
+
+@pytest.mark.asyncio
+async def test_missing_ack_is_not_retried_by_the_client():
+    sock = system2_socket()
+    client, _ = make_client(sock)
+    async with client:
+        with pytest.raises(DuplexConnectionError, match="timed out waiting for admission"):
+            await client.submit_function_call_output("call_a", "uncertain", timeout_s=0.05)
+        assert len(sent(sock, "conversation.item.create")) == 1
+        sock.feed(SESSION_CLOSED)
 
 
 def test_defaults_keep_pending_tools_across_an_interruption():

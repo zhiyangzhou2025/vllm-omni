@@ -1077,10 +1077,23 @@ no duplex model honours it.
 
 **Client library.** `DuplexClientBase.send_function_call_output` and `cancel_function_call`
 send these events. `vllm_omni.clients.tool_calls.DuplexToolRunner` runs each tool
-in its own task, so audio keeps streaming. A handler must return a `str`: anything
-else is reported as a failed tool, so serialize structured output yourself. The runner reports failures with `function_call.cancel`, stops a tool when its call settles, and
-sends `response.create` only when the model needs it. Pass `function_call_session_defaults()` as `extra_body` when
-opening the session to keep pending tools across an interruption.
+in its own task, so audio keeps streaming. An ordinary handler returns a `str`.
+The runner reports handler failures with `function_call.cancel`, stops a tool
+when its call settles, and sends `response.create` only when the model needs it.
+Pass `function_call_session_defaults()` as `extra_body` only on models that
+support keeping pending tools across an interruption.
+
+For `tool_mode: system2_control`, register a handler under `system2_launch`.
+It can return a single string (one final segment) or be an async generator that
+yields `System2Result(content, final=False)` and ends with a result marked
+`final=True`. The runner assigns indices and waits for each segment's admission
+before asking the generator for another. It retries a refused backlog segment
+with the same index, up to eight times, while the application continues sending
+audio. If admission times out or the connection fails, the runner records the
+error in `delivery_errors` and stops without automatically resending.
+`retry_result` is for ordinary single-result tools, not generator recovery.
+Applications that manage their own System 2 tasks can use
+`DuplexClientBase.submit_function_call_output` to await each segment's admission.
 
 ```python
 from vllm_omni.clients.duplex import DuplexClient, SessionConfig
