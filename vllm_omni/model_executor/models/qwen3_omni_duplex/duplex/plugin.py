@@ -91,6 +91,7 @@ PLUGIN_ID = "qwen3_omni_duplex"
 TOOL_BLOCK_TEMPLATE = "<|im_start|>tool\n{content}<|im_end|>\n"
 _SYSTEM2_KEY = "_qwen3_duplex_system2"
 _SYSTEM2_SUBMITTED_KEY = "_qwen3_duplex_system2_submitted"
+_SYNTHETIC_WINDOW_KEY = "_qwen3_duplex_synthetic_window"
 _MAX_QUEUED_RESULTS = 8
 _MAX_QUEUED_TOOL_TOKENS = 2048
 _MAX_RESULT_CHARS = 4000
@@ -232,6 +233,11 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             return {**config, _SYSTEM_AUDIO_STATE_KEY: state}
         return config
 
+    def silence_unit_payload(self) -> dict[str, object]:
+        # The shared channel removes its own bookkeeping marker before planning.
+        # This model-local marker survives long enough to keep tool results queued.
+        return {**super().silence_unit_payload(), _SYNTHETIC_WINDOW_KEY: True}
+
     def plan_append(
         self,
         *,
@@ -268,9 +274,13 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         prefix = () if request_id in self._submitted_prefix else self._system_prefix_token_ids(runtime_config)
         # Carry one result on a real window. Planning does not consume it.
         system2 = _system2(runtime_config)
+        synthetic = isinstance(payload, Mapping) and payload.get(_SYNTHETIC_WINDOW_KEY) is True
+        if synthetic:
+            assert isinstance(payload, Mapping)
+            payload = {key: value for key, value in payload.items() if key != _SYNTHETIC_WINDOW_KEY}
         tool_token_ids: list[int] = []
         submitted: tuple[str, int | None] | None = None
-        if system2 is not None and isinstance(payload, Mapping) and not payload.get("engine_injected_unit"):
+        if system2 is not None and isinstance(payload, Mapping) and not synthetic:
             if system2["reset"]:
                 payload = {
                     **payload,

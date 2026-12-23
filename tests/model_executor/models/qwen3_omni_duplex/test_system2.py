@@ -235,6 +235,26 @@ async def test_external_abandonment_resets_without_a_tool_block(monkeypatch, rea
 
 
 @pytest.mark.asyncio
+async def test_engine_generated_silence_does_not_take_queued_result(monkeypatch):
+    async with _session(monkeypatch) as h:
+        call_id = await _launch(h, [])
+        assert _errors(await _answer(h, call_id, 0, "real input only", final=True)) == []
+        model = h.runner.model
+        payload = model.silence_unit_payload()
+        payload["engine_injected_unit"] = True
+        before = len(h.port.submissions)
+        await model._append_via_data_plane(
+            payload, final=False, operation_id=None, expected_epoch=h.session.epoch, input_audio_part=None
+        )
+        assert len(h.port.submissions) == before + 1
+        synthetic = h.port.submissions[-1].prompt
+        assert _tool(synthetic) == (None, [])
+        payload = synthetic["model_intermediate_buffer"]["duplex"]["payload"]
+        assert "engine_injected_unit" not in payload and "_qwen3_duplex_synthetic_window" not in payload
+        assert _tool(await _append(h)) == ("final", _block("real input only"))
+
+
+@pytest.mark.asyncio
 async def test_rejected_append_does_not_pop_result(monkeypatch):
     async with _session(monkeypatch) as h:
         call_id = await _launch(h, [])
