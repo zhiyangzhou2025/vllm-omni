@@ -2916,11 +2916,19 @@ class DuplexSessionRunner:
         self.memory.cancel_interaction()
         playback_was_active = helpers.assistant_playback_active(self.session)
         if event_type in {"input.cancel", "barge_in"}:
-            model_state.audio_buffer.clear()
-            session.release_buffered_input_bytes()
+            retain_pcm = (
+                event_type == "barge_in"
+                and (session.active_response_id is not None or playback_was_active)
+                and model_state.audio_buffer.retain_unconfirmed_pcm_for_barge_in()
+            )
+            if not retain_pcm:
+                model_state.audio_buffer.clear()
+                session.release_buffered_input_bytes()
             model_state.input_since_commit = False
             model_state.speech_since_commit = False
-            model_state.clear_committed_audio()
+            released = model_state.clear_committed_audio()
+            if retain_pcm:
+                session.release_input_bytes(released)
             self.control.reset_vad()
             if self.out.projector is not None:
                 clear_input_buffer(self.out.projector)

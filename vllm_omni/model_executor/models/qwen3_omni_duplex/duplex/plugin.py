@@ -565,7 +565,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             supports_model_native_turn_policy=True,
             supports_external_turn_signal=False,
             supports_client_commit=False,
-            supports_barge_in=False,
+            supports_barge_in=True,
             supports_input_append=True,
             supports_replace_latest_chunk=False,
             supports_reencode_context=False,

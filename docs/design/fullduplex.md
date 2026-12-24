@@ -1058,6 +1058,10 @@ for queue updates and the final validity check before delivery.
   yielding. An append task already past its last check is harmless: its stage
   request is bound to the old epoch's request id, which the abort covers, and
   the base never emits session-owned outputs to a client.
+  Models can opt in to carrying buffered and unconfirmed audio into the new
+  epoch when explicit `BargeIn` stops an active reply or pending playback.
+  This does not retain the old request or allow old-epoch output.
+  `input.cancel` and `input_audio_buffer.clear` still discard buffered input.
 - **Native MiniCPM interruption retains the Thinker.** For automatic resumable
   sessions, `response.cancel`, `output_audio_buffer.clear`, explicit barge-in
   and overlap-policy barge-in stop the response and invalidate its queued

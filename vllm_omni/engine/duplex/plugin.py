@@ -163,6 +163,10 @@ class PcmAppendBuffer(ABC):
     @abstractmethod
     def clear(self) -> None: ...
 
+    def retain_unconfirmed_pcm_for_barge_in(self) -> bool:
+        """Opt in to carrying buffered and runner-unconfirmed PCM into a new epoch."""
+        return False
+
     @abstractmethod
     def clear_force_listen(self) -> None: ...
 

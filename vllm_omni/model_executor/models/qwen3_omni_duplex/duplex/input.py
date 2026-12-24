@@ -217,6 +217,16 @@ class Qwen3OmniDuplexPcmBuffer(PcmAppendBuffer):
         self.reservations.clear()
         self.buffer.clear()
 
+    def retain_unconfirmed_pcm_for_barge_in(self) -> bool:
+        # Reservations are in wire order. Restore them before cancelling their
+        # tasks, whose independent rollbacks would otherwise prepend in task order.
+        if self.reservations:
+            self.buffer[:0] = b"".join(reservation.raw for reservation in self.reservations)
+            for reservation in self.reservations:
+                reservation._active = False
+            self.reservations.clear()
+        return True
+
     def clear_force_listen(self) -> None:
         return None
 

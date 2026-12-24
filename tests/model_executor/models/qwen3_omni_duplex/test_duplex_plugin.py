@@ -473,7 +473,7 @@ def test_capabilities_are_resumable_and_audio_only() -> None:
     assert capabilities.supports_realtime_endpoint is True
     assert capabilities.required_input_modalities == frozenset({"audio"})
     assert capabilities.chunk_period_ms == 480
-    assert capabilities.supports_barge_in is False
+    assert capabilities.supports_barge_in is True
 
 
 def test_silence_unit_is_one_window() -> None:
