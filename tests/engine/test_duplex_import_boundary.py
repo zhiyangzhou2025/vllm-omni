@@ -75,6 +75,7 @@ forbidden_prefixes = (
     "vllm_omni.model_executor.models.nemotron_voicechat.duplex",
     "vllm_omni.model_executor.models.personaplex.duplex",
     "vllm_omni.model_executor.models.sage_interaction.duplex",
+    "vllm_omni.model_executor.models.sophon_realtime_v2.duplex",
 )
 loaded = sorted(
     name
@@ -116,6 +117,7 @@ forbidden_prefixes = (
     "vllm_omni.model_executor.models.nemotron_voicechat.duplex",
     "vllm_omni.model_executor.models.personaplex.duplex",
     "vllm_omni.model_executor.models.sage_interaction.duplex",
+    "vllm_omni.model_executor.models.sophon_realtime_v2.duplex",
     "vllm_omni.model_executor.models.response_judge",
     "vllm_omni.engine.duplex.response_judge",
 )
