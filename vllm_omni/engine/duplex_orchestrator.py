@@ -83,6 +83,7 @@ class DuplexOrchestratorRequestState(OrchestratorRequestState):
     fence: DuplexFence | None = None
     stage_fences: dict[int, DuplexFence] = field(default_factory=dict)
     config_generation: int = -1
+    private_output: bool = False
     # Session stats (RFC #8325): per stage, the chunks with spans since its last
     # session output, and the chunk of its latest producing step.
     pending_perf_chunks: dict[int, set[tuple[int, int]]] = field(default_factory=dict)
@@ -517,6 +518,12 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
     ) -> bool:
         if not req_state.session_owned:
             return False
+        if isinstance(req_state, DuplexOrchestratorRequestState) and req_state.private_output:
+            runner = self.session_manager.runner_for_request_id(req_id)
+            if runner is not None and req_state.fence is not None:
+                runner.private_stages.on_error(req_id, next_stage_id, req_state.fence, exc)
+            # The private request task owns cleanup, including early cancellation.
+            return True
         # Resumable resident Stage0: stage failure closes the session.
         # Ephemeral turn-commit: free this turn's stages without tearing down WS.
         close_session = (
@@ -709,6 +716,8 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         )
 
     def ensure_request(self, context: DuplexStageRequestContext) -> None:
+        if context.private_output and context.stage_id != context.final_stage_id:
+            raise ValueError("Private generation must stay on a single stage")
         if self.replica_placement is not None:
             replica_id = self.replica_placement.route(context.session_id, context.stage_id)
             if not self.stage_pools[context.stage_id].is_replica_available(replica_id):
@@ -727,6 +736,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 session_id=context.session_id,
                 fence=context.fence,
                 config_generation=context.config_generation,
+                private_output=context.private_output,
                 # Resumable stage resources survive turns, so their parent is the session.
                 trace=RequestTrace(self.tracer, context.request_id, session_trace.headers())
                 if self.tracer is not None and session_trace is not None
@@ -1038,6 +1048,11 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         req_state: OrchestratorRequestState,
         stage_metrics: Any,
     ) -> None:
+        if isinstance(req_state, DuplexOrchestratorRequestState) and req_state.private_output:
+            runner = self.session_manager.runner_for_request_id(req_state.request_id)
+            if runner is not None and req_state.fence is not None and output.request_id == req_state.request_id:
+                runner.private_stages.on_output(req_state.request_id, stage_id, req_state.fence, output)
+            return
         plan = self.plugin.plan_partial_stage_output(self, stage_id, replica_id, output, req_state)
         deferred: PartialStageForward | None = None
         if plan is not None:

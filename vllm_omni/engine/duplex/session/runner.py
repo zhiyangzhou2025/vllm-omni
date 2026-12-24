@@ -30,6 +30,7 @@ from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field
 from fractions import Fraction
+from functools import cached_property
 from typing import TYPE_CHECKING, TypeVar, cast
 
 import pybase64 as base64
@@ -134,6 +135,7 @@ from vllm_omni.engine.duplex.session.input_clock import (
 from vllm_omni.engine.duplex.session.lease import DuplexLeaseActivity
 from vllm_omni.engine.duplex.session.memory_runtime import SessionMemoryRuntime
 from vllm_omni.engine.duplex.session.model_channel import ModelChannel
+from vllm_omni.engine.duplex.session.private_stages import SessionPrivateStages
 from vllm_omni.engine.duplex.session.tool_calls import (
     LoopTimerScheduler,
     ToolCallAbandonment,
@@ -396,6 +398,10 @@ class DuplexSessionRunner:
     # ------------------------------------------------------------------ #
     # Public interface                                                   #
     # ------------------------------------------------------------------ #
+
+    @cached_property
+    def private_stages(self) -> SessionPrivateStages:
+        return SessionPrivateStages(self.ctx, self._background_tasks)
 
     def start(self) -> None:
         self._loop = asyncio.get_running_loop()
