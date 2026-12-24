@@ -60,14 +60,15 @@ class _TurnAudio:
 
     ``s_turn`` is the Stage 0 turn being projected, ``done_turn`` the first turn
     whose audio has all been sent. A later turn's text is held until then.
-    ``windows`` pairs each speak window with the turn it belongs to.
+    ``windows`` pairs each speak window and its Thinker metrics with the turn
+    it belongs to, until that window's audio is projected.
     """
 
     s_turn: int = 0
     done_turn: int = 0
     held: dict[int, str] = field(default_factory=dict)
     template: dict[str, object] | None = None
-    windows: deque[tuple[int, bool]] = field(default_factory=deque)
+    windows: deque[tuple[int, bool, dict[str, object] | None]] = field(default_factory=deque)
 
 
 SYSTEM2_LAUNCH = "system2_launch"
@@ -211,6 +212,9 @@ class Qwen3OmniDuplexDataPlane(DuplexDataPlane):
             "uses_model_runner_scheduler": True,
             "runner_kv_backed": True,
         }
+        metrics = getattr(output, "metrics", None)
+        if isinstance(metrics, dict) and isinstance(stage_metrics := metrics.get("stage_metrics"), dict):
+            projected["stage_metrics"] = stage_metrics
         yield projected
         if decision is None:
             return
@@ -230,6 +234,7 @@ class Qwen3OmniDuplexDataPlane(DuplexDataPlane):
                 "end_of_turn": False,
                 "user_speech_events": [],
             }
+            control.pop("stage_metrics", None)
             if action == DUPLEX_TOKENS.cancel:
                 control[FUNCTION_CANCEL_KEY] = True
             elif action == DUPLEX_TOKENS.launch:
@@ -282,6 +287,7 @@ class Qwen3OmniDuplexDataPlane(DuplexDataPlane):
                     yield projected
                     continue
                 in_flight = turns.done_turn < turns.s_turn
+                stage_metrics = projected.pop("stage_metrics", None)
                 turns.template = dict(projected)
                 if projected["text"] and in_flight:
                     turns.held[turns.s_turn] = turns.held.get(turns.s_turn, "") + str(projected["text"])
@@ -289,7 +295,11 @@ class Qwen3OmniDuplexDataPlane(DuplexDataPlane):
                 projected["end_of_turn"] = False
                 decision = window_decision(window_token_ids(next(iter(getattr(output, "outputs", ()) or ()), None)))
                 if decision in ("speak", "turn_end"):
-                    turns.windows.append((turns.s_turn, decision == "turn_end"))
+                    # The window can close while the preceding reply is still
+                    # playing. Attribute its stats when its own audio arrives.
+                    turns.windows.append(
+                        (turns.s_turn, decision == "turn_end", stage_metrics if isinstance(stage_metrics, dict) else None)
+                    )
                     if decision == "turn_end":
                         turns.s_turn += 1
                 elif (
@@ -297,11 +307,13 @@ class Qwen3OmniDuplexDataPlane(DuplexDataPlane):
                 ):
                     projected["is_listen"] = False
                     projected["model_listen"] = False
+                elif stage_metrics is not None:
+                    projected["stage_metrics"] = stage_metrics
                 yield projected
         for output in audio:
             request_id = output.request_id
             turns = self._turns.setdefault(request_id, _TurnAudio())
-            window_turn, final = turns.windows.popleft()
+            window_turn, final, stage_metrics = turns.windows.popleft()
             if window_turn in turns.held and turns.done_turn >= window_turn and turns.template is not None:
                 yield {
                     **turns.template,
@@ -320,7 +332,7 @@ class Qwen3OmniDuplexDataPlane(DuplexDataPlane):
                 encoded = self._encode_audio(samples, 24000, response_format, getattr(context, "speed", None))
             if self.is_terminal(request_id):
                 continue
-            yield {
+            projected = {
                 "supported": True,
                 "data_plane_request_id": request_id,
                 "text": "",
@@ -342,6 +354,9 @@ class Qwen3OmniDuplexDataPlane(DuplexDataPlane):
                 "uses_model_runner_scheduler": True,
                 "runner_kv_backed": True,
             }
+            if stage_metrics is not None:
+                projected["stage_metrics"] = stage_metrics
+            yield projected
         del result
 
 

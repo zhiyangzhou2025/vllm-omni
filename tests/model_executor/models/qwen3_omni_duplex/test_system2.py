@@ -329,7 +329,7 @@ def test_projection_does_not_repeat_actions_or_count_them_as_audio_windows():
     result = {"data_plane_outputs": [_window("req", _LAUNCH)]}
     projected = list(plane.project(result, context=context))
     assert sum(FUNCTION_CALL_KEY in row for row in projected) == 1
-    assert list(plane._turns["req"].windows) == [(0, False)]
+    assert list(plane._turns["req"].windows) == [(0, False, None)]
     assert FUNCTION_CALL_KEY not in plane._turns["req"].template
     assert not any(FUNCTION_CALL_KEY in row for row in plane.project(result, context=context))
     result = {"data_plane_outputs": [_window("req", _LAUNCH + _RELAUNCH)]}

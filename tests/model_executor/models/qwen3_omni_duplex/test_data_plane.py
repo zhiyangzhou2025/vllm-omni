@@ -11,11 +11,15 @@ from vllm_omni.model_executor.models.qwen3_omni_duplex.duplex.data_plane import 
 from vllm_omni.model_executor.models.qwen3_omni_duplex.tokens import DUPLEX_TOKENS
 
 
-def _result(token_ids: list[int], *, finished: bool = False, text: str = "") -> dict[str, object]:
+def _result(
+    token_ids: list[int], *, finished: bool = False, text: str = "", elapsed_ms: float | None = None
+) -> dict[str, object]:
     # The session runs on DELTA output, so the projected step carries only the
     # token it sampled; the window lives in the cumulative view.
     completion = SimpleNamespace(text=text, token_ids=token_ids[-1:], cumulative_token_ids=token_ids)
     output = SimpleNamespace(request_id="req", stage_id=0, finished=finished, outputs=[completion])
+    if elapsed_ms is not None:
+        output.metrics = {"stage_metrics": {"0": {"stage_gen_time_ms": elapsed_ms}}}
     return {"data_plane_outputs": [output]}
 
 
@@ -25,6 +29,15 @@ def test_listen_window_projects_as_listen() -> None:
     assert projected["is_listen"] is True
     assert projected["model_listen"] is True
     assert projected["end_of_turn"] is False
+
+
+def test_thinker_metrics_are_not_repeated_on_system2_events() -> None:
+    tokens = [DUPLEX_TOKENS.speak, DUPLEX_TOKENS.launch, DUPLEX_TOKENS.unit_end]
+    projected, control = Qwen3OmniDuplexDataPlane().project(_result(tokens, elapsed_ms=12.5))
+
+    assert projected["stage_metrics"] == {"0": {"stage_gen_time_ms": 12.5}}
+    assert "qwen3_duplex_function_call" in control
+    assert "stage_metrics" not in control
 
 
 def test_turn_end_window_projects_as_end_of_turn() -> None:
@@ -240,10 +253,12 @@ def test_held_next_turn_text_flushes_before_its_audio_without_another_thinker_st
     plane = Qwen3OmniDuplexDataPlane(lambda *_args: "pcm")
     plane.set_audio_stage(2)
 
-    def project_stage0(tokens: list[int], text: str, turn: int) -> list[dict[str, object]]:
+    def project_stage0(
+        tokens: list[int], text: str, turn: int, elapsed_ms: float | None = None
+    ) -> list[dict[str, object]]:
         return list(
             plane.project(
-                _result(tokens, text=text),
+                _result(tokens, text=text, elapsed_ms=elapsed_ms),
                 context=DuplexDataPlaneContext(modalities=("text", "audio"), active_response_turn_id=turn),
             )
         )
@@ -260,13 +275,23 @@ def test_held_next_turn_text_flushes_before_its_audio_without_another_thinker_st
         )
 
     project_stage0([DUPLEX_TOKENS.speak, 100], "previous", 0)
-    project_stage0([DUPLEX_TOKENS.speak, 100, DUPLEX_TOKENS.turn_eos, DUPLEX_TOKENS.unit_end], "", 0)
+    previous_closed, = project_stage0(
+        [DUPLEX_TOKENS.speak, 100, DUPLEX_TOKENS.turn_eos, DUPLEX_TOKENS.unit_end], "", 0, elapsed_ms=10.0
+    )
     held = project_stage0([DUPLEX_TOKENS.speak, 101], "later", 0)
-    project_stage0([DUPLEX_TOKENS.speak, 101, DUPLEX_TOKENS.turn_eos, DUPLEX_TOKENS.unit_end], "", 0)
+    next_closed, = project_stage0(
+        [DUPLEX_TOKENS.speak, 101, DUPLEX_TOKENS.turn_eos, DUPLEX_TOKENS.unit_end], "", 0, elapsed_ms=20.0
+    )
 
     assert [event["text"] for event in held] == [""]
-    assert [event["text"] for event in project_audio(0)] == [""]
+    assert "stage_metrics" not in previous_closed
+    assert "stage_metrics" not in next_closed
+    previous_audio, = project_audio(0)
+    assert previous_audio["text"] == ""
+    assert previous_audio["stage_metrics"] == {"0": {"stage_gen_time_ms": 10.0}}
     next_turn = project_audio(1)
+    assert "stage_metrics" not in next_turn[0]
+    assert next_turn[1]["stage_metrics"] == {"0": {"stage_gen_time_ms": 20.0}}
     assert [(event["text"], event["audio_data"], event["model_turn_id"], event["end_of_turn"]) for event in next_turn] == [
         ("later", "", 1, False),
         ("", "pcm", 1, True),
