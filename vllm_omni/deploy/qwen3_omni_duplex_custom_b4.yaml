@@ -1,4 +1,4 @@
-# H100 80GB：双卡双会话，Thinker 使用逻辑 GPU 1，Talker 和 Code2Wav 共用逻辑 GPU 0。
+# H100 80GB 单卡 4 路会话配置，三个阶段共用逻辑 GPU 0。
 # Thinker 和 Talker 启用 CUDA Graph，Code2Wav 使用 eager。
 pipeline: qwen3_omni_duplex
 session_mode: duplex
@@ -7,7 +7,7 @@ enable_prefix_caching: false
 async_chunk: true
 
 duplex_session:
-  max_sessions: 2
+  max_sessions: 4
   warmup_frames: 0
 
 connectors:
@@ -24,9 +24,9 @@ stages:
     enforce_eager: false
     enable_flashinfer_autotune: false
     max_model_len: 8192
-    max_num_seqs: 2
-    gpu_memory_utilization: 0.86
-    devices: "1"
+    max_num_seqs: 4
+    gpu_memory_utilization: 0.825
+    devices: "0"
     default_sampling_params:
       temperature: 0.0
 
@@ -35,8 +35,8 @@ stages:
     enforce_eager: false
     enable_flashinfer_autotune: false
     max_model_len: 16384
-    max_num_seqs: 2
-    gpu_memory_utilization: 0.40
+    max_num_seqs: 4
+    gpu_memory_utilization: 0.11
     devices: "0"
     output_connectors:
       to_stage_2: codec_stream
@@ -53,8 +53,8 @@ stages:
     enable_chunked_prefill: false
     max_num_batched_tokens: 8192
     max_model_len: 8192
-    max_num_seqs: 2
-    gpu_memory_utilization: 0.12
+    max_num_seqs: 4
+    gpu_memory_utilization: 0.065
     devices: "0"
     input_connectors:
       from_stage_1: codec_stream

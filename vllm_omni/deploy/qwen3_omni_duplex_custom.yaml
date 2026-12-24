@@ -1,4 +1,5 @@
-# Single-session validation profile: Thinker on GPU 0, Talker and Code2Wav on GPU 1.
+# H100 80GB 默认配置，单卡 8 路会话，三个阶段共用逻辑 GPU 0。
+# Thinker 和 Talker 启用 CUDA Graph，Code2Wav 使用 eager。
 pipeline: qwen3_omni_duplex
 session_mode: duplex
 trust_remote_code: true
@@ -6,7 +7,7 @@ enable_prefix_caching: false
 async_chunk: true
 
 duplex_session:
-  max_sessions: 1
+  max_sessions: 8
   warmup_frames: 0
 
 connectors:
@@ -20,23 +21,23 @@ stages:
   - stage_id: 0
     async_chunk: false
     async_scheduling: false
-    enforce_eager: true
+    enforce_eager: false
     enable_flashinfer_autotune: false
     max_model_len: 8192
-    max_num_seqs: 1
-    gpu_memory_utilization: 0.86
+    max_num_seqs: 8
+    gpu_memory_utilization: 0.863
     devices: "0"
     default_sampling_params:
       temperature: 0.0
 
   - stage_id: 1
     async_scheduling: false
-    enforce_eager: true
+    enforce_eager: false
     enable_flashinfer_autotune: false
     max_model_len: 16384
-    max_num_seqs: 1
-    gpu_memory_utilization: 0.40
-    devices: "1"
+    max_num_seqs: 8
+    gpu_memory_utilization: 0.11
+    devices: "0"
     output_connectors:
       to_stage_2: codec_stream
     subtalker_sampling_params:
@@ -52,9 +53,9 @@ stages:
     enable_chunked_prefill: false
     max_num_batched_tokens: 8192
     max_model_len: 8192
-    max_num_seqs: 1
-    gpu_memory_utilization: 0.12
-    devices: "1"
+    max_num_seqs: 8
+    gpu_memory_utilization: 0.025
+    devices: "0"
     input_connectors:
       from_stage_1: codec_stream
     default_sampling_params:

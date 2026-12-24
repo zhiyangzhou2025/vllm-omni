@@ -21,8 +21,7 @@ PIPELINES = {
     "qwen3_omni_duplex_talker_code2wav.yaml": QWEN3_OMNI_DUPLEX_TALKER_CODE2WAV_PIPELINE,
     "qwen3_omni_duplex_custom.yaml": QWEN3_OMNI_DUPLEX_PIPELINE,
     "qwen3_omni_duplex_custom_b2.yaml": QWEN3_OMNI_DUPLEX_PIPELINE,
-    "qwen3_omni_duplex_custom_b1_graph.yaml": QWEN3_OMNI_DUPLEX_PIPELINE,
-    "qwen3_omni_duplex_custom_b2_graph.yaml": QWEN3_OMNI_DUPLEX_PIPELINE,
+    "qwen3_omni_duplex_custom_b4.yaml": QWEN3_OMNI_DUPLEX_PIPELINE,
 }
 DEPLOY_DIR = Path(__file__).parents[4] / "vllm_omni" / "deploy"
 # The Talker is served only through the Talker+Code2Wav pair, so its own
@@ -47,24 +46,36 @@ def test_each_debugging_topology_numbers_its_stages_from_zero(name: str) -> None
         assert [int(stage["stage_id"]) for stage in deploy["stages"]] == list(range(len(pipeline.stages)))
 
 
-def test_two_session_profile_sizes_all_stages_for_concurrent_history_trim() -> None:
-    deploy = yaml.safe_load((DEPLOY_DIR / "qwen3_omni_duplex_custom_b2.yaml").read_text())
-    assert deploy["duplex_session"]["max_sessions"] == 2
-    assert [stage["max_num_seqs"] for stage in deploy["stages"]] == [2, 2, 2]
-    assert deploy["enable_prefix_caching"] is False
-    assert deploy["stages"][0]["async_scheduling"] is False
-
-
-@pytest.mark.parametrize(("sessions", "devices"), [(1, ["0", "0", "0"]), (2, ["1", "0", "0"])])
-def test_graph_profiles_keep_code2wav_eager(sessions: int, devices: list[str]) -> None:
-    deploy = yaml.safe_load((DEPLOY_DIR / f"qwen3_omni_duplex_custom_b{sessions}_graph.yaml").read_text())
+@pytest.mark.parametrize(
+    ("name", "sessions", "memory_utilization"),
+    [
+        ("qwen3_omni_duplex_custom.yaml", 8, (0.863, 0.11, 0.025)),
+        ("qwen3_omni_duplex_custom_b2.yaml", 2, (0.825, 0.11, 0.07)),
+        ("qwen3_omni_duplex_custom_b4.yaml", 4, (0.825, 0.11, 0.065)),
+    ],
+)
+def test_single_gpu_profiles_keep_validated_capacity_and_graph_settings(
+    name: str, sessions: int, memory_utilization: tuple[float, float, float]
+) -> None:
+    deploy = yaml.safe_load((DEPLOY_DIR / name).read_text())
     stages = deploy["stages"]
     assert deploy["duplex_session"]["max_sessions"] == sessions
     assert [stage["max_num_seqs"] for stage in stages] == [sessions] * 3
-    assert [stage["devices"] for stage in stages] == devices
+    assert [stage["devices"] for stage in stages] == ["0"] * 3
     assert [stage["enforce_eager"] for stage in stages] == [False, False, True]
+    assert tuple(stage["gpu_memory_utilization"] for stage in stages) == memory_utilization
     assert deploy["enable_prefix_caching"] is False
-    assert stages[0]["async_scheduling"] is False
+    assert deploy["async_chunk"] is True
+    assert stages[0]["async_chunk"] is False
+    assert all(stage["async_scheduling"] is False for stage in stages)
+
+
+def test_three_stage_pipeline_defaults_to_eight_sessions_on_one_gpu() -> None:
+    name = QWEN3_OMNI_DUPLEX_PIPELINE.default_deploy_config_name
+    assert name == "qwen3_omni_duplex_custom.yaml"
+    deploy = yaml.safe_load((DEPLOY_DIR / name).read_text())
+    assert deploy["duplex_session"]["max_sessions"] == 8
+    assert [stage["devices"] for stage in deploy["stages"]] == ["0"] * 3
 
 
 def test_both_window_protocol_stages_are_served_by_the_duplex_class() -> None:
