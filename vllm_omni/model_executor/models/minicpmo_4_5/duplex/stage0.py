@@ -813,6 +813,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         track_playback_history: bool = False,
         stage0_window: dict[str, object] | None = None,
         text_token_ids: list[int] | None = None,
+        observation_token_ids: list[int] | None = None,
         tool_frame_lengths: tuple[int, ...] = (),
         prepend_text_token_ids: list[int] | None = None,
     ) -> _PrefillSteps:
@@ -1065,6 +1066,14 @@ class MiniCPMO45Stage0DuplexRuntime:
                 state.pending_window_unit.embeds.extend(embed_parts[unit_embed_start:])
                 state.pending_window_unit.token_ids.extend(token_ids[unit_token_start:])
             chunk_size = self._streaming_chunk_size(processor)
+        if observation_token_ids and units_built:
+            ids = torch.tensor(observation_token_ids, dtype=torch.long, device=self._model_device())
+            embeds = self._as_2d_tensor(self._token_embedder()(ids))
+            embed_parts.append(embeds)
+            token_ids.extend(observation_token_ids)
+            if state.pending_window_unit is not None:
+                state.pending_window_unit.embeds.append(embeds)
+                state.pending_window_unit.token_ids.extend(observation_token_ids)
         if text_token_ids and units_built:
             # Official mixed-mode prefill puts <backend> text after the media
             # and samples from its final token, in the same resident KV.

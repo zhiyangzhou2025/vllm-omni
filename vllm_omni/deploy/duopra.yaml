@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
+base_config: realtime_venus_omni.yaml
+pipeline: duopra
+session_mode: duplex

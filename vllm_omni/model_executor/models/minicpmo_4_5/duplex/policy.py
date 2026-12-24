@@ -13,6 +13,8 @@ if TYPE_CHECKING:
 
 # Server-owned token IDs appended after the media in one native input unit.
 APPEND_TEXT_TOKEN_IDS_KEY = "duplex_append_text_token_ids"
+# Observations follow the media but do not reopen the speech gate or enter the result archive.
+APPEND_OBSERVATION_TOKEN_IDS_KEY = "duplex_append_observation_token_ids"
 # Server-owned control carried on one append, echoed as row-local output metadata.
 INTERRUPTION_KEY = "duplex_interruption"
 

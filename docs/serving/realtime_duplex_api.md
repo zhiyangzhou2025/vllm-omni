@@ -1179,7 +1179,9 @@ For offline probes, `--ack-collected-audio` explicitly simulates immediate
 playback of received audio. Interactive applications must acknowledge audio
 actually played. See the
 [Venus tool examples](gh-file:recipes/inclusionAI/Realtime-Venus.md#tool-execution)
-for local arithmetic, inventory lookup and voice requests.
+for local arithmetic, inventory lookup and voice requests, and the
+[Duopra tool examples](gh-file:recipes/Chechen123/Duopra.md#tool-execution)
+for schema injection and live updates.
 
 Deployment setting `duplex_session.max_tool_calls_per_session` (default 4096)
 bounds the records one session may track, pending calls and settled tombstones
