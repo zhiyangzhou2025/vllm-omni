@@ -1573,6 +1573,10 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         if "max_completion_tokens" in explicit_fields and request.max_completion_tokens is not None:
             overrides["max_tokens"] = request.max_completion_tokens
 
+        # Chat uses a boolean plus a count; the sampler takes the count directly.
+        if "logprobs" in explicit_fields and request.logprobs:
+            overrides["logprobs"] = request.top_logprobs or 0
+
         return overrides
 
     @staticmethod
