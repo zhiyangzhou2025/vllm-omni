@@ -1,0 +1,16 @@
+# Single-stage audio understanding with the checkpoint's own dense or hybrid LM.
+async_chunk: false
+
+stages:
+  - stage_id: 0
+    devices: "0"
+    dtype: bfloat16
+    enforce_eager: true
+    enable_prefix_caching: false
+    gpu_memory_utilization: 0.85
+    max_model_len: 4096
+    max_num_seqs: 2
+    limit_mm_per_prompt:
+      audio:
+        count: 2
+        length: 480000

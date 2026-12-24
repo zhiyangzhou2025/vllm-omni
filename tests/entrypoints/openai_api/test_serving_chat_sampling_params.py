@@ -637,6 +637,17 @@ def test_request_sampling_overrides_preserve_deploy_defaults(mock_engine_client,
     assert defaults["stop_token_ids"] == original.stop_token_ids == [2, 32000]
 
 
+@pytest.mark.parametrize("top_logprobs", [0, 20])
+def test_build_sampling_params_list_forwards_chat_logprobs(mock_engine_client, top_logprobs):
+    serving_chat = build_serving_chat(engine_client=mock_engine_client)
+    request = ChatCompletionRequest(model="test", messages=[], logprobs=True, top_logprobs=top_logprobs)
+
+    result = serving_chat._build_sampling_params_list_from_request(request)
+
+    assert result[0].logprobs == top_logprobs
+    assert all(params.logprobs is None for params in result[1:])
+
+
 def test_build_sampling_params_list_empty_stop_preserves_yaml(mock_engine_client, mock_request):
     """Test that empty stop list in request preserves YAML defaults via
     _build_sampling_params_list_from_request."""

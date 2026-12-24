@@ -1,0 +1,11 @@
+DuplexJev
+Copyright 2026 Adventists.ai and the DuplexJev authors.
+
+The audio model, processor and encoder configuration are adapted from
+https://github.com/adventists-ai/duplexjev/tree/b851ea57ba48b351bb9381d6c16d6d10619a9d6b/vllm_plugin/duplexjev_vllm
+under the Apache License, Version 2.0.
+
+The portable encoder is derived from Qwen3-ASR (https://github.com/QwenLM),
+Apache License 2.0, Alibaba Cloud. The Ultravox projector design follows
+Ultravox (https://github.com/fixie-ai/ultravox), MIT License,
+Copyright (c) 2023 Fixie.ai.
