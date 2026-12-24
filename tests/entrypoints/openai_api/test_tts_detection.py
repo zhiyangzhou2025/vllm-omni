@@ -177,6 +177,7 @@ _PIPELINE_STAGES = [
     "moss_tts_nano",
     "phonon",
     "qwen3_tts",
+    "sophon_tts_flash",
     "step_audio2_thinker",
     "talker",
     "thinker",

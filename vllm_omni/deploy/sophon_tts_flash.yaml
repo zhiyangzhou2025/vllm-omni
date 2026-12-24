@@ -1,0 +1,11 @@
+# Sophon-Realtime v2 talker checkpoint, standalone speech serving on one GPU.
+base_config: qwen3_tts.yaml
+pipeline: sophon_tts_flash
+stages:
+  - stage_id: 0
+    max_num_seqs: 4
+    gpu_memory_utilization: 0.18
+    kv_cache_memory_bytes: 4294967296
+  - stage_id: 1
+    max_num_seqs: 4
+    gpu_memory_utilization: 0.30
