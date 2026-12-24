@@ -183,6 +183,7 @@ _OMNI_MODELS = {
         "qwen3_tts_code2wav",
         "Qwen3TTSCode2Wav",
     ),
+    "SophonTTSFlashTalker": ("sophon_tts_flash", "talker", "SophonTTSFlashTalker"),
     ## Confucius4-TTS
     "Confucius4TTSTalkerForConditionalGeneration": (
         "confucius4_tts",
