@@ -30,6 +30,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
     "VoxCPM2Config": "vllm_omni.transformers_utils.configs.voxcpm2",
     "VoxtralTTSConfig": "vllm_omni.transformers_utils.configs.voxtral_tts",
     "CosyVoice3Config": "vllm_omni.transformers_utils.configs.cosyvoice3",
+    "Qwen3ASREncoderConfig": "vllm_omni.transformers_utils.configs.duplexjev",
     "Confucius4Config": "vllm_omni.transformers_utils.configs.confucius4_tts",
     "Confucius4TTSConfig": "vllm_omni.transformers_utils.configs.confucius4_tts",
     "MiniMaxMusic3Config": "vllm_omni.transformers_utils.configs.minimax_music3",
@@ -72,6 +73,7 @@ __all__ = [
     "VoxCPM2Config",
     "VoxtralTTSConfig",
     "CosyVoice3Config",
+    "Qwen3ASREncoderConfig",
     "Confucius4Config",
     "Confucius4TTSConfig",
     "MiniMaxMusic3Config",
@@ -113,6 +115,7 @@ from vllm_omni.transformers_utils.configs import auk as _auk  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import chatterbox as _chatterbox  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import confucius4_tts as _confucius4_tts  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import cosyvoice3 as _cosyvoice3  # noqa: F401, E402
+from vllm_omni.transformers_utils.configs import duplexjev as _duplexjev  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import fish_omni as _fish_omni  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import fish_speech as _fish_speech  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import glm_tts as _glm_tts  # noqa: F401, E402
