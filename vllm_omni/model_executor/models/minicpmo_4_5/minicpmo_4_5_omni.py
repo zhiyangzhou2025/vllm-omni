@@ -46,6 +46,7 @@ from vllm_omni.model_executor.duplex_action_capture import (
 )
 from vllm_omni.model_executor.duplex_sampling import DuplexSamplingRow
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import (
+    APPEND_OBSERVATION_TOKEN_IDS_KEY,
     APPEND_TEXT_TOKEN_IDS_KEY,
     INTERRUPTION_KEY,
     MiniCPMO45DuplexPolicy,
@@ -926,6 +927,9 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             if isinstance(raw_prepend, list) and raw_prepend
             else None
         )
+        observation_ids = (
+            runtime_config.get(APPEND_OBSERVATION_TOKEN_IDS_KEY) if isinstance(runtime_config, dict) else None
+        )
         return {
             "epoch": _optional_int(duplex.get("epoch")),
             "seq": _optional_int(duplex.get("seq")),
@@ -937,6 +941,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             "interruption_turn_closed": duplex.get("interruption_turn_closed") is True,
             "stage0_window": window if isinstance(window, dict) else None,
             "text_token_ids": text_token_ids if isinstance(text_token_ids, list) else None,
+            "observation_token_ids": observation_ids if isinstance(observation_ids, list) else None,
             "prepend_text_token_ids": prepend_ids,
         }
 
