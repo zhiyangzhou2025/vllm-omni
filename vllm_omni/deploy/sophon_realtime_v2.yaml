@@ -23,6 +23,7 @@ connectors:
 
 stages:
   - stage_id: 0
+    async_chunk: false
     devices: "0"
     dtype: bfloat16
     gpu_memory_utilization: 0.85

@@ -34,7 +34,7 @@ def test_sophon_deploy_uses_only_the_speech_connector(tmp_path):
     assert [s.input_sources for s in stages] == [(), (), (1,)]
     assert all(s.model_config.session_mode == "duplex" for s in resolved.stage_configs)
     thinker, talker, codec = (s.connector_config for s in resolved.stage_configs)
-    assert not thinker.input_connectors and not thinker.output_connectors
+    assert not thinker.async_chunk and not thinker.input_connectors and not thinker.output_connectors
     assert not talker.input_connectors and not codec.output_connectors
     assert talker.output_connectors == {"to_stage_2": "speech"}
     assert codec.async_chunk and codec.input_connectors == {"from_stage_1": "speech"}
