@@ -2125,7 +2125,10 @@ cancels its tasks and releases its recordings.
    for replay until the journal overflows (`session.resync_required`). Audio
    explicitly tagged for write receipts gets an internal, response-scoped
    receipt after a successful live WebSocket write. Journal acceptance and
-   replay do not generate receipts, and a write is not a playback ACK;
+   replay do not generate receipts, and a write is not a playback ACK. A
+   response can seal its receipt binding at generation completion without
+   waiting for delivery. The binding accepts already emitted chunks through the
+   final sequence, unless cancellation or a new binding retires it first;
 5. disconnect: a resumable session is detached (`attachment.detach` +
    `omni.detach_session`, engine-owned grace); a superseded socket's
    disconnect is a no-op; a non-resumable session is closed. Takeover sends

@@ -3,15 +3,25 @@
 
 import asyncio
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import pytest_asyncio
+import torch
 
-from tests.engine.test_duplex_orchestrator import SESSION_ID, _build, _close, _open
+from tests.engine.test_duplex_orchestrator import SESSION_ID, _build, _close, _open, _submit
+from tests.entrypoints.duplex.test_duplex_serving import FakeOmni, _handler
+from tests.entrypoints.duplex.test_duplex_serving import _open as open_transport
+from vllm_omni.engine.duplex.commands import AudioWritten
+from vllm_omni.engine.duplex.delivery import DuplexOutputBuffer
+from vllm_omni.engine.duplex.events import ReceiptedAudioDelta
 from vllm_omni.engine.serialization import deserialize_additional_information
+from vllm_omni.entrypoints.duplex.audio_encoding import encode_audio
 from vllm_omni.model_executor.models.qwen3_tts.configuration_qwen3_tts import Qwen3TTSTalkerConfig
 from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import build_assistant_text
+from vllm_omni.model_executor.models.sophon_realtime_v2.duplex.realtime_reply import SophonRealtimeReply
 from vllm_omni.model_executor.models.sophon_realtime_v2.duplex.talker_input import SophonTalkerInput
 from vllm_omni.model_executor.models.sophon_realtime_v2.duplex.talker_output import SophonTalkerOutput
 
@@ -20,10 +30,19 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.asyncio]
 
 
 @pytest_asyncio.fixture
-async def pipeline(mocker):
+async def pipeline(mocker, request):
     orch, clients, rpc, _ = _build(stages=3)
     try:
-        assert (await _open(orch, rpc)).ok
+        buffer = DuplexOutputBuffer(max_bytes=65536, max_events=64)
+        modalities = getattr(request, "param", ("text",))
+        if "audio" in modalities:
+            mocker.patch(
+                "vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin.resolve_default_ref_audio",
+                return_value=(np.zeros(16000, dtype=np.float32), 16000),
+            )
+        assert (await _open(orch, rpc, output_buffer=buffer, modalities=modalities)).ok
+        for expected in ("session.created", "session.updated"):
+            assert (await asyncio.wait_for(buffer.get(), 2)).type == expected
         orch.async_chunk = True
         clients[2].custom_process_input_func = None
         runner = orch.session_manager.runners[SESSION_ID]
@@ -47,6 +66,8 @@ async def pipeline(mocker):
             await orch._route_output(stage, 0, result, state, None)
 
         yield SimpleNamespace(
+            buffer=buffer,
+            config=config,
             orch=orch,
             clients=clients,
             rpc=rpc,
@@ -223,3 +244,134 @@ async def test_stale_turn_cannot_deliver_or_append(pipeline, spec):
     with pytest.raises(asyncio.CancelledError):
         await output.finish()
     assert not p.audio and p.updates.empty()
+
+
+async def _through(buffer, event_type):
+    seen = []
+    async with asyncio.timeout(2):
+        while True:
+            event = await buffer.get()
+            seen.append(event)
+            if event.type == event_type:
+                return seen
+
+
+def _realtime(p, spec):
+    return SophonRealtimeReply(
+        p.runner,
+        lambda: SophonTalkerInput(spec, p.config, voice="chelsie", max_model_len=64),
+        encode_audio=encode_audio,
+        timeout_s=5,
+    )
+
+
+@pytest.mark.parametrize("pipeline", [("audio", "text")], indirect=True)
+async def test_realtime_writes_first_and_terminal_delta_once(pipeline, spec, mocker):
+    p = pipeline
+    output = _realtime(p, spec)
+    text = "Get the trust now"
+    await output.append(text)
+    rid = p.clients[1].add_request_calls[0][0].request_id
+    state = p.orch.request_states[rid]
+    prefix = await _through(p.buffer, "response.output_audio_transcript.delta")
+    assert prefix[0].type == "response.created"
+    assert prefix[-1].to_realtime()["delta"] == text
+    empty = torch.empty(0, dtype=torch.int16)
+    await p.orch._route_output(2, 0, _codec(rid, empty), state, None)
+    await p.orch._route_output(2, 0, _codec(rid, [empty, torch.tensor([1, -2], dtype=torch.int16)]), state, None)
+    first = (await _through(p.buffer, "response.output_audio.delta"))[-1]
+    assert isinstance(first, ReceiptedAudioDelta)
+    assert first.audio == b"\x01\x00\xfe\xff" and first.write_sequence == 1
+    assert first.response_id == output.response_id and output.sent_seconds == 0
+
+    omni = FakeOmni()
+    handler = _handler(omni)
+    ws, handle, task = await open_transport(handler, omni)
+
+    # The actual transport sender writes the event; forward its typed receipt to the real runner.
+    async def submit(command):
+        handle.commands.append(command)
+        p.runner.submit(command)
+
+    mocker.patch.object(handle, "submit", side_effect=submit)
+    mocker.patch.object(handle, "output_guard", side_effect=p.buffer.guard)
+    try:
+        await handler._send_event(handle.session_id, first, handle=handle)
+        async with asyncio.timeout(2):
+            while output.sent_seconds == 0:
+                await asyncio.sleep(0)
+        assert output.sent_seconds == 2 / 24000
+        finish = asyncio.create_task(output.finish())
+        assert (await asyncio.wait_for(p.updates.get(), 2)).final
+        await p.emit(state, 1, finished=True)
+        await p.orch._route_output(2, 0, _codec(rid, torch.tensor([3], dtype=torch.int16), finished=True), state, None)
+        await asyncio.wait_for(finish, 2)
+        assert output.sent_seconds == 2 / 24000 and p.runner.session.active_response_id is None
+        assert p.runner.out.write_receipts.bound
+        tail = (await _through(p.buffer, "response.output_audio.delta"))[-1]
+        assert isinstance(tail, ReceiptedAudioDelta)
+        assert tail.write_sequence == 2 and tail.audio == b"\x03\x00"
+        await handler._send_event(handle.session_id, tail, handle=handle)
+        done = await _through(p.buffer, "response.done")
+        assert [event.type for event in done].count("response.output_audio.done") == 1
+        assert done[-1].to_realtime()["response"]["status"] == "completed"
+        assert isinstance(handle.commands[-1], AudioWritten)
+        await _submit(p.orch, handle.commands[-1])
+        assert output.sent_seconds == 3 / 24000 and not p.runner.out.write_receipts.bound
+        assert rid not in p.orch.request_states
+        assert p.runner.session.playback.committed_ms == 0
+    finally:
+        ws.disconnect()
+        await asyncio.wait_for(task, 2)
+
+
+def _codec(rid, audio, *, finished=False):
+    return SimpleNamespace(
+        request_id=rid, finished=finished, multimodal_output={"model_outputs": audio, "sr": torch.tensor(24000)}
+    )
+
+
+@pytest.mark.parametrize("pipeline", [("audio", "text")], indirect=True)
+@pytest.mark.parametrize("failed", [False, True])
+async def test_realtime_aborted_reply_invalidates_queued_audio_and_late_receipts(pipeline, spec, failed):
+    p = pipeline
+    old = _realtime(p, spec)
+    await old.append("Get the trust now")
+    rid = p.clients[1].add_request_calls[0][0].request_id
+    state = p.orch.request_states[rid]
+    result = _codec(rid, torch.zeros(24))
+    await p.orch._route_output(2, 0, result, state, None)
+    old.abort(failed=failed)
+    await p.orch._route_output(2, 0, result, state, None)
+    events = await _through(p.buffer, "response.done")
+    assert not any(isinstance(event, ReceiptedAudioDelta) for event in events)
+    assert events[-1].to_realtime()["response"]["status"] == ("failed" if failed else "cancelled")
+    new = _realtime(p, spec)
+    # Give the new binding a sequence 1 too: only the response ID distinguishes the stale receipt.
+    await new.append("Get the trust now")
+    new_id = p.clients[1].add_request_calls[-1][0].request_id
+    await p.orch._route_output(2, 0, _codec(new_id, torch.zeros(24)), p.orch.request_states[new_id], None)
+    receipt = AudioWritten(response_id=old.response_id, epoch=p.runner.session.epoch, sequence=1, samples=24, sent_at=1)
+    p.runner.out.write_receipts.receive(receipt)
+    p.runner.out.write_receipts.receive(replace(receipt, response_id=new.response_id, epoch=receipt.epoch + 1))
+    assert old.sent_seconds == new.sent_seconds == 0
+    p.runner.out.write_receipts.receive(replace(receipt, response_id=new.response_id))
+    assert new.sent_seconds == 0.001
+    new.abort(failed=False)
+
+
+async def test_realtime_text_only_does_not_open_talker(pipeline):
+    p = pipeline
+
+    def no_talker():
+        pytest.fail("Text-only reply opened a Talker")
+
+    output = SophonRealtimeReply(p.runner, no_talker, encode_audio=encode_audio, timeout_s=5)
+    await output.append("Hello")
+    await output.finish()
+    events = await _through(p.buffer, "response.done")
+    assert events[0].type == "response.created"
+    text = [event for event in events if event.type == "response.output_text.delta"]
+    assert len(text) == 1 and text[0].to_realtime()["delta"] == "Hello"
+    assert not any(event.type.startswith("response.output_audio") for event in events)
+    assert not p.runner.out.write_receipts.bound and not p.clients[1].add_request_calls

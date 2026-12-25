@@ -2117,26 +2117,8 @@ class ModelChannel:
                     session.clear_request()
                 if not auto_response:
                     data_plane.mark_terminal(data_plane_request_id)
-            should_commit = self.should_commit_response_to_history(session, response_id)
-            committed_message = session.end_response(commit_text=should_commit, preserve_request=auto_response)
-            committed = self._settle_finished_response(
-                session,
-                response_id,
-                should_commit=should_commit,
-                committed_message=committed_message,
-            )
-            model_turn_id = coerce_int(model_result.get("model_turn_id"))
-            if model_turn_id is not None:
-                session.complete_model_turn(model_turn_id)
-            self._out.emit(
-                {
-                    "type": "response.done",
-                    "session_id": session.session_id,
-                    "response_id": response_id,
-                    "epoch": session.epoch,
-                    "committed": committed,
-                    "playback": session.playback.as_dict(),
-                }
+            self.finish_response(
+                response_id, preserve_request=auto_response, model_turn_id=coerce_int(model_result.get("model_turn_id"))
             )
             await self._release_ephemeral_request(
                 data_plane_request_id,
@@ -2144,6 +2126,32 @@ class ModelChannel:
                 abort_prewarmed=model_result.get("abort_data_plane_request") is True,
             )
         return close_reason, emitted_response
+
+    def finish_response(
+        self, response_id: str | None, *, preserve_request: bool = False, model_turn_id: int | None = None
+    ) -> None:
+        """Settle playback, history and the public terminal after projecting the final delta."""
+        session = self._ctx.session
+        should_commit = self.should_commit_response_to_history(session, response_id)
+        committed_message = session.end_response(commit_text=should_commit, preserve_request=preserve_request)
+        committed = self._settle_finished_response(
+            session,
+            response_id,
+            should_commit=should_commit,
+            committed_message=committed_message,
+        )
+        if model_turn_id is not None:
+            session.complete_model_turn(model_turn_id)
+        self._out.emit(
+            {
+                "type": "response.done",
+                "session_id": session.session_id,
+                "response_id": response_id,
+                "epoch": session.epoch,
+                "committed": committed,
+                "playback": session.playback.as_dict(),
+            }
+        )
 
     def _settle_finished_response(self, session, response_id, *, should_commit: bool, committed_message) -> bool:
         """Store the final history before reconciling an ACK received earlier."""

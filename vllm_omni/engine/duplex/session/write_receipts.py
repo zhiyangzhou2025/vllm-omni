@@ -23,6 +23,7 @@ class _ResponseWrites:
     on_written: Callable[[AudioWritten], None]
     emitted: int = 0
     written: int = 0
+    sealed: bool = False
 
 
 class AudioWriteReceipts:
@@ -37,6 +38,14 @@ class AudioWriteReceipts:
     def bind(self, response_id: str, on_written: Callable[[AudioWritten], None]) -> None:
         """绑定唯一回复 ID；新绑定自动使旧回执失效。"""
         self._response = _ResponseWrites(response_id, self._session.epoch, on_written)
+
+    def seal(self, response_id: str) -> None:
+        """停止标记新块；最后一次写出可能晚于合成结束，不能阻塞无回执的消费者。"""
+        response = self._target(response_id, self._session.epoch)
+        if response is not None:
+            response.sealed = True
+            if response.written == response.emitted:
+                self.retire(response_id)
 
     def retire(self, response_id: str) -> None:
         if self._response is not None and self._response.response_id == response_id:
@@ -53,7 +62,7 @@ class AudioWriteReceipts:
         """仅标记绑定回复实际投影后的 24 kHz 单声道 PCM16。"""
         epoch = self._session.epoch if event.epoch is None else event.epoch
         response = self._target(event.response_id, epoch)
-        if response is None or isinstance(event, ReceiptedAudioDelta):
+        if response is None or response.sealed or isinstance(event, ReceiptedAudioDelta):
             return event
         if event.format != "pcm16" or event.sample_rate_hz != 24000:
             return event
@@ -75,4 +84,6 @@ class AudioWriteReceipts:
             return
         # 单写者按发送顺序入队；未发送、失效或仅记日志的块可留下空号。
         response.written = receipt.sequence
+        if response.sealed and response.written == response.emitted:
+            self.retire(receipt.response_id)
         response.on_written(receipt)

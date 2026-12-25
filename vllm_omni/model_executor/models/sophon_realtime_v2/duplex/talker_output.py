@@ -32,13 +32,13 @@ class SophonTalkerOutput(ReplyOutput):
         self._encoder = encoder
         self._on_text = on_text
         self._on_abort = on_abort
-        self._started = self._closed = False
+        self._started = self._closed = self._aborted = False
         self._samples = 0
         self._playback_end = 0.0
 
     def note_sent(self, samples: int, *, sent_at: float) -> None:
         """只在该回复的新 24 kHz 单声道音频写出成功后计时，不计排队或重放。"""
-        if not self._closed and samples > 0:
+        if not self._aborted and samples > 0:
             self._samples += samples
             self._playback_end = max(self._playback_end, sent_at) + samples / 24000
 
@@ -73,6 +73,6 @@ class SophonTalkerOutput(ReplyOutput):
 
     def abort(self, *, failed: bool) -> None:
         if not self._closed:
-            self._closed = True
+            self._closed = self._aborted = True
             self._stream.abort()
             self._on_abort(failed)

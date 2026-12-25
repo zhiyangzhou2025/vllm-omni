@@ -109,7 +109,7 @@ class CumulativeAudioTextDataPlane(DuplexDataPlane):
         multimodal = multimodal_output(output, completion)
         audio = audio_value(multimodal)
         if self.audio_output_is_delta:
-            audio_delta = _join_audio_chunks(audio)
+            audio_delta = join_audio_chunks(audio)
             if not audio_sample_count(audio_delta):
                 audio_delta = None
         else:
@@ -146,10 +146,10 @@ class CumulativeAudioTextDataPlane(DuplexDataPlane):
         }
 
 
-__all__ = ["CumulativeAudioTextDataPlane"]
+__all__ = ["CumulativeAudioTextDataPlane", "join_audio_chunks"]
 
 
-def _join_audio_chunks(audio: object | None) -> object | None:
+def join_audio_chunks(audio: object | None) -> object | None:
     """One flat waveform for DELTA audio that arrived as several chunks.
 
     In DELTA mode the output processor skips consolidation, so audio from more
