@@ -28,6 +28,14 @@ class _Output(ReplyOutput):
         self.events.append("open")
         self.draining = asyncio.Event()
         self.drained = asyncio.Event()
+        self.segment_draining = asyncio.Event()
+        self.segment_drained = asyncio.Event()
+
+    async def flush_segment(self):
+        self.events.append("segment_final")
+        self.segment_draining.set()
+        await self.segment_drained.wait()
+        self.events.append("segment_drained")
 
     async def append(self, text):
         self.events.append(text)
@@ -284,13 +292,24 @@ async def test_eos_during_playback_rechecks_with_finished_thought_and_no_filler(
     *_, clause = await asyncio.wait_for(s.clauses.get(), 1)
     clause.set_result(SpeakerClause("This is still being played.", True))
     await asyncio.wait_for(s.opened.wait(), 1)
-    assert not s.clauses.qsize() and not s.output.draining.is_set()
+    await asyncio.wait_for(s.output.segment_draining.wait(), 1)
+    assert s.clauses.empty() and not s.output.draining.is_set()
     update("final answer", True)
+    await asyncio.sleep(0)
+    assert s.clauses.empty()
+    s.output.segment_drained.set()
     _, _, args, last = await asyncio.wait_for(s.clauses.get(), 1)
     assert not args["filler"] and args["thought"] == "final answer"
     last.set_result(SpeakerClause(" Conclusion.", True))
     await asyncio.wait_for(s.output.draining.wait(), 1)
-    assert s.events == ["open", "This is still being played.", " Conclusion.", "final"]
+    assert s.events == [
+        "open",
+        "This is still being played.",
+        "segment_final",
+        "segment_drained",
+        " Conclusion.",
+        "final",
+    ]
 
 
 async def test_short_eos_fills_once_then_empty_clause_waits_for_last_sentence(session):
@@ -306,8 +325,10 @@ async def test_short_eos_fills_once_then_empty_clause_waits_for_last_sentence(se
     filler.set_result(SpeakerClause(" see.", True))
     *_, clause = await asyncio.wait_for(s.clauses.get(), 1)
     clause.set_result(SpeakerClause("", True))
-    await asyncio.sleep(0)
-    assert s.events == ["open", "Hi.", " Let me see."]
+    await asyncio.wait_for(s.output.segment_draining.wait(), 1)
+    assert not s.output.draining.is_set()
+    assert s.events == ["open", "Hi.", " Let me see.", "segment_final"]
+    s.output.segment_drained.set()
     update("verified", True)
     _, _, args, clause = await asyncio.wait_for(s.clauses.get(), 1)
     assert args["thought_finished"] and args["spoken"] == "Hi. Let me see."

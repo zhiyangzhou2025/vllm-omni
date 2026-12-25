@@ -44,6 +44,10 @@ class ReplyOutput(ABC):
         """Accept one new clause, applying backpressure if needed."""
 
     @abstractmethod
+    async def flush_segment(self) -> None:
+        """Finalize and drain any current synthesis without ending the reply."""
+
+    @abstractmethod
     async def finish(self) -> None:
         """Finalize text once and drain all trailing output."""
 
@@ -77,14 +81,23 @@ class _Reply:
         except TimeoutError:
             pass
 
+    async def flush_segment(self) -> None:
+        if self.output is not None:
+            await self.output.flush_segment()
+
     async def wait_while_playing(self) -> None:
-        if self.output is None:
+        if self.output is None or self.thought_done:
             return
         estimated_end = self.first_clause_at + estimated_seconds(self.spoken)
+        flushed = False
         while not self.thought_done:
             remaining = max(self.output.remaining_seconds, estimated_end - asyncio.get_running_loop().time())
             if remaining <= QUIET_SECONDS:
                 break
+            if not flushed:
+                await self.flush_segment()
+                flushed = True
+                continue  # Recheck the playback horizon after the segment drains.
             await self.wait_for_thought(min(0.03, remaining - QUIET_SECONDS))
 
     def update(self, thought: str, done: bool) -> None:
@@ -266,6 +279,7 @@ class SophonReplies:
                 if reply.thought_done or endings >= 2:
                     return
                 endings = 2
+                await reply.flush_segment()
                 await reply.wait_for_thought(END_SECONDS)
                 continue
 
@@ -277,6 +291,7 @@ class SophonReplies:
                     continue
                 if fills == len(reply.fillers):
                     held = True
+                    await reply.flush_segment()
                     await reply.wait_for_thought(HOLD_SECONDS)
                     continue
                 clause = await self._write(reply, reply.fillers[fills])
@@ -294,6 +309,7 @@ class SophonReplies:
                     prefix = reply.fillers[0]
                 else:
                     endings = 2
+                    await reply.flush_segment()
                     await reply.wait_for_thought(END_SECONDS)
                 continue
             if clause.eos or len(reply.spoken) > 2500:

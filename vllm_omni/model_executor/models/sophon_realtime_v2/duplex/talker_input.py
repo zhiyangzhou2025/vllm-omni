@@ -54,6 +54,10 @@ class SophonTalkerInput:
         self._text = ""
         self._started = self._closed = False
 
+    def new_segment(self) -> SophonTalkerInput:
+        """Start fresh text state without changing the reply's voice or model limits."""
+        return SophonTalkerInput(self._encoder.spec, self._config, voice=self._voice, max_model_len=self._max_model_len)
+
     def push(self, text: str, *, final: bool = False) -> TokensPrompt | TalkerTextAppend | None:
         if self._closed:
             raise RuntimeError("Sophon Talker text input has already ended")

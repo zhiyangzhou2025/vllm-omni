@@ -165,13 +165,14 @@ async def test_unprojected_raw_terminal_can_finish_either_stage(pipeline, spec, 
     assert rid not in p.orch.request_states
 
 
-@pytest.mark.parametrize("phase", ["submit", "append", "drain"])
+@pytest.mark.parametrize("phase", ["submit", "append", "drain", "segment"])
 async def test_cancel_retires_both_stages_and_drops_late_audio(pipeline, spec, mocker, phase):
     p = pipeline
     output = p.create(spec)
     blocked = asyncio.Event()
     stopped = asyncio.Event()
-    if phase != "drain":
+    waiting_on_codec = phase in ("drain", "segment")
+    if not waiting_on_codec:
         name = "submit" if phase == "submit" else "append_text_input"
         original = getattr(p.orch, name)
 
@@ -189,8 +190,8 @@ async def test_cancel_retires_both_stages_and_drops_late_audio(pipeline, spec, m
         work = asyncio.create_task(output.append("Get the trust now"))
     else:
         await output.append("Get the trust now")
-        work = asyncio.create_task(output.finish())
-    if phase == "drain":
+        work = asyncio.create_task(output.flush_segment() if phase == "segment" else output.finish())
+    if waiting_on_codec:
         assert (await asyncio.wait_for(p.updates.get(), 2)).final
     else:
         await asyncio.wait_for(blocked.wait(), 2)
@@ -203,10 +204,10 @@ async def test_cancel_retires_both_stages_and_drops_late_audio(pipeline, spec, m
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(work, 2)
     await asyncio.wait_for(asyncio.gather(*owned, return_exceptions=True), 2)
-    assert phase == "drain" or stopped.is_set()
+    assert waiting_on_codec or stopped.is_set()
     cleanup.assert_any_await([rid], abort=True)
     assert rid not in p.runner.session.resource_request_ids() and rid not in p.orch.request_states
-    if phase != "drain":
+    if not waiting_on_codec:
         mocker.stop(barrier)
     new = p.create(spec)
     await new.append("Get the trust now")
@@ -323,6 +324,47 @@ async def test_realtime_writes_first_and_terminal_delta_once(pipeline, spec, moc
     finally:
         ws.disconnect()
         await asyncio.wait_for(task, 2)
+
+
+@pytest.mark.parametrize("pipeline", [("audio", "text")], indirect=True)
+async def test_realtime_flushes_two_segments_under_one_response(pipeline, spec):
+    p = pipeline
+    output = _realtime(p, spec)
+    response_id = output.response_id
+    await output.flush_segment()  # An idle flush never opens a worker request.
+    seen = []
+    requests = []
+    for seq, text in enumerate(("Get the trust now.", " Hello again."), 1):
+        await output.append(text)
+        assert len(p.clients[1].add_request_calls) == seq
+        rid = p.clients[1].add_request_calls[-1][0].request_id
+        requests.append(rid)
+        state = p.orch.request_states[rid]
+        drain = asyncio.create_task(output.flush_segment() if seq == 1 else output.finish())
+        final = await asyncio.wait_for(p.updates.get(), 2)
+        assert final.final and final.request_id == rid
+        await p.emit(state, 1, finished=True)
+        await p.orch._route_output(
+            2, 0, _codec(rid, torch.tensor([seq], dtype=torch.int16), finished=True), state, None
+        )
+        await asyncio.wait_for(drain, 2)
+        seen.extend(await _through(p.buffer, "response.output_audio.delta"))
+        assert seen[-1].response_id == response_id and seen[-1].write_sequence == seq
+        p.runner.out.write_receipts.receive(
+            AudioWritten(response_id=response_id, epoch=p.runner.session.epoch, sequence=seq, samples=1, sent_at=seq)
+        )
+        assert output.sent_seconds == seq / 24000 and rid not in p.orch.request_states
+        if seq == 1:
+            assert p.runner.session.active_response_id == response_id
+            assert p.runner.out.write_receipts.bound
+            await p.orch._route_output(2, 0, _codec(rid, torch.tensor([99], dtype=torch.int16)), state, None)
+            await output.flush_segment()  # Repeated flush is a no-op.
+    seen.extend(await _through(p.buffer, "response.done"))
+    assert len(set(requests)) == 2 and p.updates.empty()
+    assert [e.audio for e in seen if isinstance(e, ReceiptedAudioDelta)] == [b"\x01\x00", b"\x02\x00"]
+    for kind in ("response.created", "response.output_audio.done", "response.done"):
+        assert sum(e.type == kind for e in seen) == 1
+    assert seen[-1].to_realtime()["response"]["status"] == "completed"
 
 
 def _codec(rid, audio, *, finished=False):

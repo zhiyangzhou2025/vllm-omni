@@ -14,7 +14,7 @@ from .talker_input import SophonTalkerInput, TalkerTextAppend
 if TYPE_CHECKING:
     from vllm.outputs import RequestOutput
 
-    from vllm_omni.engine.duplex.session.text_stream import SessionTextStreams
+    from vllm_omni.engine.duplex.session.text_stream import SessionTextStreams, TextStream
 
 
 class SophonTalkerOutput(ReplyOutput):
@@ -28,7 +28,10 @@ class SophonTalkerOutput(ReplyOutput):
         on_audio: Callable[[RequestOutput], None],
         on_abort: Callable[[bool], None],
     ) -> None:
-        self._stream = streams.open(stage_id=1, timeout_s=timeout_s, on_output=on_audio)
+        self._streams = streams
+        self._timeout_s = timeout_s
+        self._on_audio = on_audio
+        self._stream: TextStream | None = None
         self._encoder = encoder
         self._on_text = on_text
         self._on_abort = on_abort
@@ -50,29 +53,45 @@ class SophonTalkerOutput(ReplyOutput):
     def remaining_seconds(self) -> float:
         return max(0.0, self._playback_end - time.monotonic())
 
-    async def _push(self, text: str, *, final: bool) -> None:
-        if self._closed:
-            raise RuntimeError("Sophon Talker output already closed")
+    async def _push(self, stream: TextStream, text: str, *, final: bool) -> None:
         update = self._encoder.push(text, final=final)
         if isinstance(update, TalkerTextAppend):
-            await self._stream.append(update.token_ids, final=update.final)
+            await stream.append(update.token_ids, final=update.final)
         elif update is not None:
-            await self._stream.start(update, final=final)
+            await stream.start(update, final=final)
             self._started = True
 
+    def _check_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("Sophon Talker output already closed")
+
     async def append(self, text: str) -> None:
-        await self._push(text, final=False)
+        self._check_open()
+        if self._stream is None:
+            self._stream = self._streams.open(stage_id=1, timeout_s=self._timeout_s, on_output=self._on_audio)
+        await self._push(self._stream, text, final=False)
         if text:
             self._on_text(text)
 
-    async def finish(self) -> None:
-        await self._push("", final=True)
+    async def flush_segment(self) -> None:
+        self._check_open()
+        stream = self._stream
+        if stream is None:
+            return
+        await self._push(stream, "", final=True)
         if self._started:
-            await self._stream.drain()
+            await stream.drain()
+        self._stream = None
+        self._started = False
+        self._encoder = self._encoder.new_segment()
+
+    async def finish(self) -> None:
+        await self.flush_segment()
         self._closed = True
 
     def abort(self, *, failed: bool) -> None:
         if not self._closed:
             self._closed = self._aborted = True
-            self._stream.abort()
+            if self._stream is not None:
+                self._stream.abort()
             self._on_abort(failed)

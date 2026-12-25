@@ -144,6 +144,12 @@ class SophonRealtimeReply(ReplyOutput):
         else:
             await self._talker.append(text)
 
+    async def flush_segment(self) -> None:
+        if self._closed or not self._is_current():
+            raise asyncio.CancelledError
+        if self._talker is not None:
+            await self._talker.flush_segment()
+
     async def finish(self) -> None:
         if self._closed or not self._is_current():
             raise asyncio.CancelledError
