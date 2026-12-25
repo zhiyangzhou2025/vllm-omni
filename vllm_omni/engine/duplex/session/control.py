@@ -72,8 +72,15 @@ class SessionControl:
         self._config: TurnDetectionConfig | None = None
         self._detector: TurnDetector | None = None
 
-    def init_turn_detection(self) -> None:
+        self._model_owned_turns = False
+
+    def init_turn_detection(self, *, model_owned: bool = False) -> None:
+        self._model_owned_turns = model_owned
         turn_detection = self._ctx.session.config.extra_body.get("realtime_turn_detection")
+        if model_owned:
+            if turn_detection is not None:
+                raise DuplexRuntimeConfigError("This model requires turn_detection=null")
+            return
         if not isinstance(turn_detection, dict) or turn_detection.get("type") not in ("server_vad", "semantic_vad"):
             self._config = None
             self._detector = None
@@ -292,6 +299,11 @@ class SessionControl:
             )
         except Exception as exc:
             self._out.emit_error("unsupported_turn_detection", str(exc), event_id=realtime_event_id)
+            return
+        if self._model_owned_turns and pending_turn_detection is not None and pending_turn_detection.config is not None:
+            self._out.emit_error(
+                "unsupported_turn_detection", "This model requires turn_detection=null", event_id=realtime_event_id
+            )
             return
         if not await self._wait_for_append_tail():
             self._out.emit_error(

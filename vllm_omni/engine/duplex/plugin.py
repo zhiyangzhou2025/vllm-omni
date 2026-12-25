@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     from vllm_omni.engine.duplex.session.context_ledger import DuplexContextLedger
     from vllm_omni.engine.duplex.session.history_calibration import HistoryCalibrationPolicy
     from vllm_omni.engine.duplex.session.history_snapshot import DuplexHistorySnapshot
+    from vllm_omni.engine.duplex.session.runner import DuplexSessionRunner
     from vllm_omni.engine.duplex.session.tool_calls import ToolCallAbandonment, ToolCallOrigin, ToolCallSettlement
 
 
@@ -533,6 +534,26 @@ class DuplexAuxiliaryRequest:
     retry_delays_s: tuple[float, ...] = ()
     # Continue at this interval after the short retry budget is exhausted.
     retry_cooldown_s: float | None = None
+
+
+class DuplexPcmController(ABC):
+    """Session-owned successor to shared VAD/buffering for autonomous PCM models."""
+
+    @abstractmethod
+    def append_audio(self, payload: Mapping[str, object]) -> None:
+        """Accept one decoded append synchronously, in mailbox order."""
+
+    @abstractmethod
+    async def clear_input(self, *, cancel_unpublished: bool = False) -> None:
+        """清除未提交输入；显式打断还需撤销已提交但尚未公开的回复。"""
+
+    @abstractmethod
+    def cancel_response(self) -> None:
+        """在 runner 撤销公开回复后同步停止生成；终态由 runner 发送。"""
+
+    @abstractmethod
+    async def close(self) -> None:
+        """Stop owned work before session resources are retired."""
 
 
 class DuplexModelPlugin(ABC):
@@ -1057,6 +1078,10 @@ class DuplexModelPlugin(ABC):
         return unit.final_segment_finished
 
     # ---- session policy (was ServingRuntimeAdapter) ----
+
+    def create_pcm_controller(self, runner: DuplexSessionRunner) -> DuplexPcmController | None:
+        """Opt in to ordered PCM; default models keep the existing input path."""
+        return None
 
     @abstractmethod
     def create_session_state(self) -> DuplexModelSessionState: ...

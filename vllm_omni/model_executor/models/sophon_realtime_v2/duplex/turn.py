@@ -65,7 +65,7 @@ def turn_question(language: Literal["zh", "en"] = "zh", last_said: str = "") -> 
 # 50 ms spec and 350 ms check land on the 60 ms and 360 ms frame boundaries.
 _CHECKS = ((10, 0.7), (18, 0.6), (25, 0.5), (40, 0.35), (65, 0.25), (100, 0.15))
 _FALLBACK_FRAMES = 100
-_ONSET_FRAMES = 3
+SOPHON_ONSET_FRAMES = 3
 
 
 class TurnAction(Enum):
@@ -119,13 +119,13 @@ class SophonTurnPolicy:
 
     def merge_at_onset(self, frames: int) -> None:
         """The gateway counts the entire prior turn, including pauses, as speech."""
-        assert self._active and self._speech == _ONSET_FRAMES
+        assert self._active and self._speech == SOPHON_ONSET_FRAMES
         self._speech += frames
 
     def advance(self, voiced: bool) -> list[TurnAction | TurnCheck]:
         if not self._active:
             self._onset = self._onset + 1 if voiced else 0
-            if self._onset < _ONSET_FRAMES:
+            if self._onset < SOPHON_ONSET_FRAMES:
                 return []
             self._generation += 1
             self._active = True

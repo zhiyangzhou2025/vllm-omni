@@ -997,7 +997,13 @@ for queue updates and the final validity check before delivery.
   `StageProgress` record queued behind each stage output, the marker of an
   input refused at admission, and the settling of an append task). The
   mailbox worker processes items one at a time.
-- **Slow work is not awaited inline.** An `AppendAudio` handler reserves
+- **Model-owned PCM turns.** A plugin may create one `DuplexPcmController`
+  per runner instead of using shared VAD and append planning. It accepts
+  decoded audio in mailbox order, under the pending-byte limit, and bounds
+  retained input separately. It must not await generation on the mailbox.
+  Shared detectors and manual commits are disabled. Clearing input preserves
+  a released response; explicit cancellation and teardown also stop owned work.
+- **Slow work is not awaited inline.** The default `AppendAudio` handler reserves
   bytes, then schedules a tracked append task on the per-session append tail:
   the task awaits `_offload(decode/resample/VAD)` on a dedicated
   `ThreadPoolExecutor` owned by the manager, then `plugin.plan_append`, then

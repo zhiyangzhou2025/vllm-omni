@@ -1,0 +1,126 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Session-owned PCM and turn control for Sophon Realtime."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, Literal
+
+import numpy as np
+
+from vllm_omni.engine.duplex.config import DuplexTurnState
+from vllm_omni.engine.duplex.plugin import DuplexPcmController
+from vllm_omni.engine.duplex.realtime_events import (
+    clear_input_buffer,
+    emit_input_speech_started,
+    emit_input_speech_stopped,
+)
+from vllm_omni.engine.duplex.session import helpers
+from vllm_omni.model_executor.common.duplex.payload import decode_pcm_f32le_payload
+
+from .audio_input import SOPHON_INPUT_RATE, SophonAudioInput, TurnInputEvent
+from .realtime_reply import SophonRealtimeReply
+from .reply import SophonReplies
+from .turn import TurnAction
+from .turn_driver import SophonTurnDriver
+
+if TYPE_CHECKING:
+    from vllm_omni.engine.duplex.plugin import EncodeAudio
+    from vllm_omni.engine.duplex.session.runner import DuplexSessionRunner
+
+    from .stage0 import SophonStage0
+    from .talker_input import SophonTalkerInput
+
+
+class SophonPcmController(DuplexPcmController):
+    def __init__(
+        self,
+        runner: DuplexSessionRunner,
+        stage: SophonStage0,
+        make_talker_input: Callable[[], SophonTalkerInput],
+        *,
+        encode_audio: EncodeAudio,
+        identity: str,
+        language: Literal["en", "zh"],
+        timeout_s: float,
+        check_timeout_s: float,
+        audio_input: SophonAudioInput | None = None,
+    ) -> None:
+        self._runner = runner
+        self._closed = False
+        self._replies = SophonReplies(
+            stage,
+            identity=identity,
+            instructions=runner.session.config.instructions or "",
+            timeout_s=timeout_s,
+            open_output=lambda: SophonRealtimeReply(
+                runner, make_talker_input, encode_audio=encode_audio, timeout_s=timeout_s
+            ),
+            on_failure=lambda: runner.out.emit_error("sophon_reply_failed", "Sophon could not produce a reply"),
+            language=language,
+        )
+        self._turn = SophonTurnDriver(
+            stage,
+            language=language,
+            last_said=self._replies.last_said,
+            on_action=self._on_action,
+            check_timeout_s=check_timeout_s,
+            audio_input=audio_input,
+        )
+
+    def _on_action(self, event: TurnInputEvent) -> np.ndarray | None:
+        runner = self._runner
+        if self._closed or runner.closing:
+            return None
+        projector = runner.out.projector
+        assert projector is not None
+        end_ms = event.end_sample * 1000 // SOPHON_INPUT_RATE
+        if event.action is TurnAction.SPEECH_STARTED:
+            previous = self._replies.on_action(event)
+            runner.session.mark_user_input_activity()
+            assert event.onset_sample is not None
+            start_ms = event.onset_sample * 1000 // SOPHON_INPUT_RATE
+            runner.out.emit_events(emit_input_speech_started(projector, audio_start_ms=start_ms))
+            return previous
+        released = event.action in (TurnAction.RELEASE_MODEL, TurnAction.RELEASE_FALLBACK)
+        if released or event.action in (TurnAction.DISCARD_SHORT, TurnAction.INPUT_LIMIT):
+            item_id = projector.active_input_item_id
+            assert item_id is not None
+            runner.out.emit_events(emit_input_speech_stopped(projector, item_id=item_id, audio_end_ms=end_ms))
+            clear_input_buffer(projector)
+            if released:
+                committed = helpers.commit_audio_input(runner.session, realtime_item_id=item_id)
+                runner.out.emit(
+                    helpers.audio_committed_payload(runner.session, committed=committed, realtime_item_id=item_id)
+                )
+            else:
+                runner.session.transition_turn(DuplexTurnState.IDLE)
+                if event.action is TurnAction.INPUT_LIMIT:
+                    runner.out.emit_error(
+                        "input_backpressure", "Sophon discarded an audio turn that exceeded its limit"
+                    )
+        return self._replies.on_action(event)
+
+    def append_audio(self, payload: Mapping[str, object]) -> None:
+        if self._closed or self._runner.closing:
+            return
+        raw = decode_pcm_f32le_payload(
+            payload, sample_rate_hz=SOPHON_INPUT_RATE, model="Sophon", check_finite=False, allow_raw_bytes=True
+        )
+        self._turn.feed(np.frombuffer(raw, dtype="<f4"))
+
+    async def clear_input(self, *, cancel_unpublished: bool = False) -> None:
+        self._replies.cancel_pending(cancel_unpublished=cancel_unpublished)
+        await self._turn.clear()
+
+    def cancel_response(self) -> None:
+        self._replies.cancel()
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._replies.cancel()
+        await self._turn.clear()
+        await self._replies.close()

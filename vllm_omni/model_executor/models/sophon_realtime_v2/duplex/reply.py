@@ -130,8 +130,7 @@ class SophonReplies:
                     return reply.release_audio
                 self.cancel()
         elif event.action in (TurnAction.CANCEL_SPECULATION, TurnAction.INPUT_LIMIT):
-            if self._current is not None and not self._current.released.is_set():
-                self.cancel()
+            self.cancel_pending()
         elif event.action == TurnAction.START_SPECULATION:
             assert event.audio is not None
             self._start(event.audio)
@@ -150,6 +149,11 @@ class SophonReplies:
         self._tasks.add(reply.task)
         reply.task.add_done_callback(self._tasks.discard)
         return reply
+
+    def cancel_pending(self, *, cancel_unpublished: bool = False) -> None:
+        reply = self._current
+        if reply is not None and (not reply.released.is_set() or (cancel_unpublished and reply.output is None)):
+            self.cancel()
 
     def cancel(self, *, merged: bool = False) -> None:
         reply = self._current

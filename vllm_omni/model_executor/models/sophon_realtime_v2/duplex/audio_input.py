@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .turn import SophonTurnPolicy, TurnAction, TurnCheck
+from .turn import SOPHON_ONSET_FRAMES, SophonTurnPolicy, TurnAction, TurnCheck
 
 SOPHON_INPUT_RATE = 16_000
 _FRAME_SAMPLES = 320
@@ -26,6 +26,7 @@ class TurnInputEvent:
     action: TurnAction | TurnCheck
     end_sample: int
     audio: np.ndarray | None = None
+    onset_sample: int | None = None
 
 
 class SophonAudioInput:
@@ -121,4 +122,7 @@ class SophonAudioInput:
             audio = np.concatenate(self._frames)
         if action in (TurnAction.DISCARD_SHORT, TurnAction.RELEASE_MODEL, TurnAction.RELEASE_FALLBACK):
             self._frames.clear()
-        return TurnInputEvent(action, self._end_sample, audio)
+        onset_sample = (
+            self._end_sample - SOPHON_ONSET_FRAMES * _FRAME_SAMPLES if action is TurnAction.SPEECH_STARTED else None
+        )
+        return TurnInputEvent(action, self._end_sample, audio, onset_sample)

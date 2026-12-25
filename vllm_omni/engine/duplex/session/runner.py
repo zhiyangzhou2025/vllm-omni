@@ -92,6 +92,7 @@ from vllm_omni.engine.duplex.events import (
 from vllm_omni.engine.duplex.plugin import (
     DuplexModelPlugin,
     DuplexModelSessionState,
+    DuplexPcmController,
     PcmAppendReservation,
     settle_response_runtime,
 )
@@ -372,6 +373,7 @@ class DuplexSessionRunner:
             self.model,
             wait_for_append_tail=self._wait_for_append_tail,
         )
+        self._pcm_controller: DuplexPcmController | None = None
         self._resident_stage0_segments = 0
         self._resident_tts_drained_at_turn: int | None = 0
         #: Unit tracking of an input-clocked session (``extra_body.clock == "input"``,
@@ -424,7 +426,8 @@ class DuplexSessionRunner:
         # Every client speaks the Realtime protocol now; the old runner forced
         # the ACK-only playback ledger for that path.
         session.config.playback_commit_policy = DuplexPlaybackCommitPolicy.ACK_ONLY.value
-        self.control.init_turn_detection()
+        self._pcm_controller = self.plugin.create_pcm_controller(self)
+        self.control.init_turn_detection(model_owned=self._pcm_controller is not None)
         self._worker = self._loop.create_task(self._run(), name=f"duplex-session-{session.session_id}")
         self.emit({"type": "session.created", "session": session.as_public_dict()})
 
@@ -946,6 +949,7 @@ class DuplexSessionRunner:
             await self._stop_worker()
             return
         self._begin_close(reason)
+        await self._close_pcm_controller()
         self._close_input_clock(reason)
         self.model_state.audio_buffer.clear()
         session.release_buffered_input_bytes()
@@ -975,6 +979,7 @@ class DuplexSessionRunner:
         """
         session = self.session
         self._begin_close(reason)
+        await self._close_pcm_controller()
         self._close_input_clock(reason)
         if not self.run.closed_emitted:
             if emit_expired:
@@ -1002,8 +1007,13 @@ class DuplexSessionRunner:
         session.close()
         await self._stop_worker()
 
+    async def _close_pcm_controller(self) -> None:
+        if self._pcm_controller is not None:
+            await self._pcm_controller.close()
+
     async def shutdown(self) -> None:
         self._begin_close("shutdown")
+        await self._close_pcm_controller()
         self.run.closed_emitted = True
         await self.tasks.cancel_append_tasks()
         self.model.cancel_data_plane_stream()
@@ -1310,6 +1320,13 @@ class DuplexSessionRunner:
             return
         session = self.session
         projector = self._require_projector()
+        if isinstance(command, Commit):
+            session.release_pending_turn()
+        if self._pcm_controller is not None and isinstance(command, Commit | CreateResponse):
+            self._emit_error(
+                "bad_event", "This model commits input and creates responses autonomously", event_id=command.event_id
+            )
+            return
         if isinstance(command, AppendAudio):
             # The manager charged the wire size (audio + video) at admission.
             # Keep it charged across decoding/VAD and release it once: at the
@@ -1352,7 +1369,6 @@ class DuplexSessionRunner:
                 release = reservation.pop_all().close
                 task.add_done_callback(lambda _done: release())
         elif isinstance(command, Commit):
-            session.release_pending_turn()
             resolved = resolve_commit(projector, command)
             self._emit_events(resolved.events)
             if resolved.reset_vad:
@@ -1362,6 +1378,8 @@ class DuplexSessionRunner:
         elif isinstance(command, CreateResponse):
             await self._on_commit(command.payload())
         elif isinstance(command, ClearInput):
+            if self._pcm_controller is not None:
+                await self._pcm_controller.clear_input()
             self._on_clear_input()
         elif isinstance(command, CancelResponse):
             control = resolve_cancel_response(projector, command)
@@ -1941,7 +1959,8 @@ class DuplexSessionRunner:
         if self._drop_frame_on_fast_path():
             return
         session = self.session
-        session.mark_user_input_activity()
+        if self._pcm_controller is None:
+            session.mark_user_input_activity()
         audio = event.get("audio") or event.get("data")
         video_frames_raw = event.get("video_frames")
         video_frames = (
@@ -1974,6 +1993,9 @@ class DuplexSessionRunner:
         clock = self._input_clock
         ack = self._current_input_ack
         detected: list[tuple[dict[str, object], TurnDetectionResult | None]]
+        if self._pcm_controller is not None and has_video:
+            self._refuse_append("invalid_input_modality", "This PCM controller accepts audio only", event)
+            return
         if video_only:
             # No PCM to decode; frames alone are the turn content.
             fmt = "pcm_f32le"
@@ -2017,6 +2039,28 @@ class DuplexSessionRunner:
                 clock.note_input_audio(
                     ack, samples=helpers.pcm_sample_count(audio, fmt), sample_rate_hz=int(sample_rate_hz)
                 )
+            if self._pcm_controller is not None:
+                if release_queued_input is not None:
+                    release_queued_input()
+                charge = helpers.audio_payload_size_bytes(event)
+                limit = self.manager.runtime_config.max_pending_input_bytes_per_session
+                if not session.reserve_input_bytes(charge, limit=limit):
+                    self._refuse_append(
+                        "input_backpressure", "Duplex session pending input exceeds server limit", event
+                    )
+                    return
+                try:
+                    self._pcm_controller.append_audio(event)
+                except ValueError as exc:
+                    self._refuse_append("bad_audio", str(exc), event)
+                    return
+                finally:
+                    session.release_input_bytes(charge)
+                if clock is not None and ack is not None:
+                    clock.note_input_handled(
+                        ack, samples=helpers.pcm_sample_count(audio, fmt), sample_rate_hz=int(sample_rate_hz)
+                    )
+                return
             try:
                 detected = await self.control.run_turn_detection(event)
             except TurnDetectionAudioError as exc:
@@ -2847,6 +2891,7 @@ class DuplexSessionRunner:
             return
         self.run.runtime_closed = True
         self._begin_close(reason)
+        await self._close_pcm_controller()
         self._close_input_clock(reason)
         self._cleanup_duplex_session_state()
         # ``closed_deferred`` means a manager-driven close already promised the
@@ -2931,6 +2976,8 @@ class DuplexSessionRunner:
         self.memory.cancel_interaction()
         playback_was_active = helpers.assistant_playback_active(self.session)
         if event_type in {"input.cancel", "barge_in"}:
+            if self._pcm_controller is not None:
+                await self._pcm_controller.clear_input(cancel_unpublished=True)
             model_state.audio_buffer.clear()
             session.release_buffered_input_bytes()
             model_state.input_since_commit = False
@@ -3175,6 +3222,8 @@ class DuplexSessionRunner:
             preserve_request=preserve_request,
             seal_status=seal_status,
         )
+        if self._pcm_controller is not None and old_response_id is not None:
+            self._pcm_controller.cancel_response()
         committed = committed_message is not None
         if old_response_id is not None:
             item_id = f"item_{old_response_id}"
