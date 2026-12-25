@@ -56,6 +56,8 @@ class ReplyOutput(ABC):
 class _Reply:
     user: UserTurn
     history: tuple[SpokenTurn, ...]
+    instructions: str
+    fillers: tuple[str, ...]
     task: asyncio.Task[None] = field(init=False)
     released: asyncio.Event = field(default_factory=asyncio.Event)
     release_audio: np.ndarray | None = None
@@ -99,13 +101,13 @@ class SophonReplies:
         stage: SophonStage0,
         *,
         identity: str,
-        instructions: str,
+        instructions: str | Callable[[], str],
         timeout_s: float,
         open_output: Callable[[], ReplyOutput],
         on_failure: Callable[[], None],
-        language: Literal["en", "zh"] = "en",
+        language: Literal["en", "zh"] | Callable[[], Literal["en", "zh"]] = "en",
     ) -> None:
-        self._fillers = FILLERS[language]
+        self._language = language
         self._stage = stage
         self._identity = identity
         self._instructions = instructions
@@ -143,7 +145,9 @@ class SophonReplies:
 
     def _start(self, audio: np.ndarray) -> _Reply:
         assert self._current is None
-        reply = _Reply(UserTurn(audio), tuple(self._history))
+        language = self._language() if callable(self._language) else self._language
+        instructions = self._instructions() if callable(self._instructions) else self._instructions
+        reply = _Reply(UserTurn(audio), tuple(self._history), instructions, FILLERS[language])
         self._current = reply
         reply.task = asyncio.create_task(self._run(reply), name="sophon-reply")
         self._tasks.add(reply.task)
@@ -214,7 +218,7 @@ class SophonReplies:
         clause = await self._stage.speak_clause(
             reply.user,
             reply.history,
-            instructions=self._instructions,
+            instructions=reply.instructions,
             thought=reply.thought,
             thought_finished=reply.thought_done,
             spoken=reply.spoken + prefix,
@@ -271,11 +275,11 @@ class SophonReplies:
                 await reply.wait_while_playing()
                 if reply.thought_done:
                     continue
-                if fills == len(self._fillers):
+                if fills == len(reply.fillers):
                     held = True
                     await reply.wait_for_thought(HOLD_SECONDS)
                     continue
-                clause = await self._write(reply, self._fillers[fills])
+                clause = await self._write(reply, reply.fillers[fills])
                 fills += 1
                 if guarded(clause.text):
                     continue
@@ -287,7 +291,7 @@ class SophonReplies:
                     endings = 2
                 elif endings == 0:
                     endings = 1
-                    prefix = self._fillers[0]
+                    prefix = reply.fillers[0]
                 else:
                     endings = 2
                     await reply.wait_for_thought(END_SECONDS)

@@ -49,10 +49,13 @@ class _Session:
         self.thoughts = asyncio.Queue()
         self.clauses = asyncio.Queue()
         self.checks = asyncio.Queue()
+        self.instructions = "instructions"
+        self.language = "en"
         self.replies = SophonReplies(
             self,
             identity="identity",
-            instructions="instructions",
+            instructions=lambda: self.instructions,
+            language=lambda: self.language,
             timeout_s=5,
             open_output=self.open_output,
             on_failure=lambda: self.events.append("error"),
@@ -115,11 +118,13 @@ async def test_speculation_waits_for_release_and_reuses_audio_until_output_drain
     clause.set_result(SpeakerClause("Hello!", False))
     await asyncio.sleep(0)
     assert not s.events and s.clauses.empty() and not s.replies.last_said()
+    s.instructions = "updated instructions"
     update("latest", True)
     s.driver.feed(_pcm(0, 7))
     await s.release()
     second, _, args, clause = await asyncio.wait_for(s.clauses.get(), 1)
     assert second is user and args["spoken"] == "Hello!"
+    assert args["instructions"] == "instructions"
     assert args["thought"] == "latest" and args["thought_finished"]
     assert s.events == ["open", "Hello!"]
     task = s.replies._current.task
@@ -132,8 +137,9 @@ async def test_speculation_waits_for_release_and_reuses_audio_until_output_drain
     assert s.events == ["open", "Hello!", " Goodbye.", "final", "done"]
     assert s.replies.last_said() == "Hello! Goodbye."
     s.driver.feed(_pcm(15, 3))
-    _, history, _, _ = await asyncio.wait_for(s.clauses.get(), 1)
+    _, history, args, _ = await asyncio.wait_for(s.clauses.get(), 1)
     assert len(history) == 1 and history[0].user is user and history[0].assistant == s.replies.last_said()
+    assert args["instructions"] == "updated instructions"
 
 
 async def test_resumed_speech_retracts_draft_and_late_callbacks_cannot_touch_replacement(session):
@@ -293,6 +299,7 @@ async def test_short_eos_fills_once_then_empty_clause_waits_for_last_sentence(se
     *_, update, _ = await asyncio.wait_for(s.thoughts.get(), 1)
     await s.release()
     *_, clause = await asyncio.wait_for(s.clauses.get(), 1)
+    s.language = "zh"
     clause.set_result(SpeakerClause("Hi.", True))
     _, _, args, filler = await asyncio.wait_for(s.clauses.get(), 1)
     assert args["filler"] and args["spoken"] == "Hi. Let me"

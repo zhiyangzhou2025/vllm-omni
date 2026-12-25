@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Sophon Realtime v2 reuses the independently deployable model stages."""
+
+from dataclasses import replace
+
+from vllm_omni.config.stage_config import PipelineConfig
+from vllm_omni.model_executor.models.duplexjev.pipeline import DUPLEXJEV_PIPELINE
+from vllm_omni.model_executor.models.sophon_tts_flash.pipeline import SOPHON_TTS_FLASH_PIPELINE
+
+_THINKER = DUPLEXJEV_PIPELINE.stages[0]
+_TALKER, _CODEC = SOPHON_TTS_FLASH_PIPELINE.stages
+SOPHON_REALTIME_V2_PIPELINE = PipelineConfig(
+    model_type="sophon_realtime",
+    default_deploy_config_name="sophon_realtime_v2.yaml",
+    duplex_plugin="vllm_omni.model_executor.models.sophon_realtime_v2.duplex.plugin.SophonDuplexPlugin",
+    stages=(
+        replace(
+            _THINKER,
+            model_arch="DuplexJevHybridForConditionalGeneration",
+            model_subdir="thinker",
+            tokenizer_subdir="thinker",
+        ),
+        # No Thinker -> Talker edge; the released reply opens Talker directly.
+        replace(_TALKER, stage_id=1, owns_tokenizer=False, model_subdir="talker", tokenizer_subdir="talker"),
+        replace(
+            _CODEC,
+            stage_id=2,
+            input_sources=(1,),
+            model_subdir="talker",
+            tokenizer_subdir="talker",
+            supports_duplex_mrv2=True,
+        ),
+    ),
+)

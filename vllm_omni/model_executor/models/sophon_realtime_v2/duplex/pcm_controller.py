@@ -42,9 +42,11 @@ class SophonPcmController(DuplexPcmController):
         *,
         encode_audio: EncodeAudio,
         identity: str,
-        language: Literal["en", "zh"],
+        language: Literal["en", "zh"] | Callable[[], Literal["en", "zh"]],
         timeout_s: float,
         check_timeout_s: float,
+        question_language: Literal["en", "zh"] | None = None,
+        default_instructions: str = "",
         audio_input: SophonAudioInput | None = None,
     ) -> None:
         self._runner = runner
@@ -52,7 +54,7 @@ class SophonPcmController(DuplexPcmController):
         self._replies = SophonReplies(
             stage,
             identity=identity,
-            instructions=runner.session.config.instructions or "",
+            instructions=lambda: runner.session.config.instructions or default_instructions,
             timeout_s=timeout_s,
             open_output=lambda: SophonRealtimeReply(
                 runner, make_talker_input, encode_audio=encode_audio, timeout_s=timeout_s
@@ -62,7 +64,7 @@ class SophonPcmController(DuplexPcmController):
         )
         self._turn = SophonTurnDriver(
             stage,
-            language=language,
+            language=question_language or (language() if callable(language) else language),
             last_said=self._replies.last_said,
             on_action=self._on_action,
             check_timeout_s=check_timeout_s,
