@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any, TypeGuard
 from opentelemetry import trace
 from vllm.logger import init_logger
 
-from vllm_omni.engine.duplex.commands import AppendAudio, AppendText, Commit, DuplexCommand
+from vllm_omni.engine.duplex.commands import AppendAudio, AppendText, AudioWritten, Commit, DuplexCommand
 from vllm_omni.engine.duplex.config import (
     DuplexConfigError,
     apply_action_capture_capability,
@@ -371,6 +371,11 @@ class DuplexSessionManager:
         """
         runner = self.runners.get(message.session_id)
         command = message.command
+        if isinstance(command, AudioWritten):
+            # 迟到的内部回执不产生客户端错误或输入时钟确认。
+            if runner is not None and not runner.closing:
+                runner.submit(command)
+            return
         if runner is None:
             self._emit_raw(
                 message.session_id,

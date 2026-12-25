@@ -18,6 +18,7 @@ Everything about a duplex *session* lives inside the engine (see
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
@@ -26,10 +27,11 @@ from functools import partial
 from fastapi import WebSocket, WebSocketDisconnect
 from vllm.logger import init_logger
 
-from vllm_omni.engine.duplex.commands import DuplexCommand, DuplexCommandError, UpdateSession
+from vllm_omni.engine.duplex.commands import AudioWritten, DuplexCommand, DuplexCommandError, UpdateSession
 from vllm_omni.engine.duplex.events import (
     DuplexEvent,
     ErrorEvent,
+    ReceiptedAudioDelta,
     SessionClosed,
     SessionCreated,
     SessionReplaced,
@@ -596,15 +598,14 @@ class OmniDuplexSessionHandler:
     async def _send_event(self, session_id: str, event: DuplexEvent, *, handle: DuplexSessionHandle) -> None:
         payload = event.to_realtime()
         is_handshake = isinstance(event, SessionCreated)
-        # ``SessionCreated`` is unjournaled. ``on_accepted`` then runs only after
-        # a successful transport send, not when a detached session merely returns.
-        # Journal acceptance (replay recorded, socket already gone) is not delivery.
         journal = not isinstance(event, _UNJOURNALED_EVENTS) and session_id not in self._resync_required_sessions
-        transport_delivered = False
+        sent_at: float | None = None
 
         def mark_transport_delivered() -> None:
-            nonlocal transport_delivered
-            transport_delivered = True
+            nonlocal sent_at
+            sent_at = time.monotonic()
+
+        on_sent = mark_transport_delivered if is_handshake or isinstance(event, ReceiptedAudioDelta) else None
 
         event_guard = partial(handle.output_guard, event)
         try:
@@ -613,7 +614,7 @@ class OmniDuplexSessionHandler:
                     session_id,
                     payload,
                     journal=journal,
-                    on_accepted=mark_transport_delivered if is_handshake else None,
+                    on_sent=on_sent,
                     event_guard=event_guard,
                 )
             except DuplexJournalOverflowError:
@@ -622,7 +623,9 @@ class OmniDuplexSessionHandler:
                 if first_overflow:
                     resync = SessionResyncRequired(session_id=session_id, reason="journal_overflow")
                     await self._attachment_registry.send_event(session_id, resync.to_realtime(), journal=False)
-                await self._attachment_registry.send_event(session_id, payload, journal=False, event_guard=event_guard)
+                await self._attachment_registry.send_event(
+                    session_id, payload, journal=False, on_sent=on_sent, event_guard=event_guard
+                )
         except KeyError:
             # Attachment registry already torn down. A handshake that never left
             # the process still has to release the engine session.
@@ -638,18 +641,36 @@ class OmniDuplexSessionHandler:
             # nobody has the session id / resume token -- detach would burn an
             # admission slot until idle expiry. Close instead (#7636 issue 9).
             # An in-flight send that then raises takes this path; one that
-            # completes has already set ``transport_delivered`` and must not.
+            # completes has already set ``sent_at`` and must not.
             logger.info("Duplex transport send failed for %s: %s", session_id, exc)
             if is_handshake:
                 await self._close_undeliverable_session(session_id)
                 return
             await self._detach_current_attachment(session_id)
             return
-        if is_handshake and not transport_delivered:
+        if is_handshake and sent_at is None:
             # Reader detached before the pump reached ``session.created``.
-            # ``send_event`` returns without raising when there is no attachment
-            # and the event is not journaled.
             await self._close_undeliverable_session(session_id)
+        if (
+            isinstance(event, ReceiptedAudioDelta)
+            and sent_at is not None
+            and event.response_id is not None
+            and event.epoch is not None
+        ):
+            try:
+                await handle.submit(
+                    AudioWritten(
+                        response_id=event.response_id,
+                        epoch=event.epoch,
+                        sequence=event.write_sequence,
+                        samples=event.write_samples,
+                        sent_at=sent_at,
+                    )
+                )
+            except DuplexSessionError as exc:
+                # 写出已发生，回执提交失败不能被当作 WebSocket 写出失败。
+                if exc.code != "session_closed":
+                    logger.warning("Duplex audio write receipt rejected for %s: %s", session_id, exc)
 
     async def _close_undeliverable_session(self, session_id: str) -> None:
         """Tear down a session whose ``session.created`` never reached the client.

@@ -23,6 +23,7 @@ from vllm_omni.engine.duplex.events import (
     AudioDelta,
     DuplexEvent,
     ErrorEvent,
+    ReceiptedAudioDelta,
     SessionClosed,
     SessionCreated,
     SessionUpdated,
@@ -460,9 +461,10 @@ async def test_transport_send_failure_detaches_the_session_instead_of_closing_it
     # Only the write half dies, so the pump's send is the one and only report
     # of the broken socket (the reader is still parked on receive).
     ws.break_sends()
-    handle.deliver(AudioDelta(session_id=handle.session_id, response_id="r1", delta="aGk="))
+    handle.deliver(_receipt_audio(handle, 1))
     await asyncio.sleep(0.05)
 
+    assert not handle.commands
     # The engine session is alive and resumable, so this is a disconnect of
     # the current attachment, not a session close; the pump keeps journaling.
     assert handle.close_reasons == []
@@ -641,6 +643,63 @@ async def _resume(
     return ws, task
 
 
+def _receipt_audio(handle: FakeHandle, sequence: int, *, delta: str = "AAA=") -> ReceiptedAudioDelta:
+    return ReceiptedAudioDelta(
+        session_id=handle.session_id,
+        response_id="r1",
+        epoch=1,
+        delta=delta,
+        sample_rate_hz=24000,
+        write_samples=len(base64.b64decode(delta)) // 2,
+        write_sequence=sequence,
+    )
+
+
+@pytest.mark.asyncio
+async def test_audio_write_receipt_counts_live_chunks_but_not_replay(mocker) -> None:
+    omni = FakeOmni()
+    handler = _handler(omni)
+    detached_processed = asyncio.Event()
+    original = handler._send_event
+
+    async def send_event(session_id, event, *, handle):
+        await original(session_id, event, handle=handle)
+        if isinstance(event, ReceiptedAudioDelta) and event.write_sequence == 2:
+            detached_processed.set()
+
+    mocker.patch.object(handler, "_send_event", side_effect=send_event)
+    ws, handle, task = await _open(handler, omni)
+    token = ws.sent[0]["resume_token"]
+    try:
+        live = _receipt_audio(handle, 1)
+        handle.deliver(live)
+        delta = await ws.wait_for(live.type)
+        receipt = await _next_command(handle, commands.AudioWritten)
+        assert isinstance(receipt, commands.AudioWritten)
+        assert (receipt.epoch, receipt.response_id, receipt.sequence, receipt.samples) == (1, "r1", 1, 1)
+        assert type(receipt.sent_at) is float and receipt.sent_at > 0
+        assert set(delta) == set(AudioDelta().to_realtime()) | {"sample_rate_hz", "server_event_seq"}
+    finally:
+        ws.disconnect()
+        await asyncio.wait_for(task, timeout=2)
+
+    handle.deliver(_receipt_audio(handle, 2))
+    await asyncio.wait_for(detached_processed.wait(), timeout=2)
+    assert len(handle.commands) == 1
+    ws2, task2 = await _resume(handler, handle.session_id, token, last_seq=0)
+    try:
+        await ws2.wait_for("session.resumed")
+        handle.deliver(_receipt_audio(handle, 3))
+        latest = await _next_command(handle, commands.AudioWritten, after=1)
+        assert isinstance(latest, commands.AudioWritten) and latest.sequence == 3
+        assert len(handle.commands) == 2
+        chunks = [payload for payload in ws2.sent if payload["type"] == live.type]
+        assert [payload["server_event_seq"] for payload in chunks] == [1, 2, 3]
+    finally:
+        ws2.disconnect()
+        await asyncio.wait_for(task2, timeout=2)
+
+
 @pytest.mark.asyncio
 async def test_resume_after_disconnect_replays_missed_events_and_rotates_the_token() -> None:
     omni = FakeOmni()
@@ -722,12 +781,15 @@ async def test_journal_overflow_degrades_to_live_delivery_with_resync_required()
     handler = _handler(omni)
     ws, handle, task = await _open(handler, omni)
 
-    handle.deliver(AudioDelta(session_id=handle.session_id, response_id="r1", delta="x" * 400))
+    handle.deliver(_receipt_audio(handle, 1, delta="AAAA" * 100))
     resync = await ws.wait_for("session.resync_required")
     assert resync["reason"] == "journal_overflow"
     delta = await ws.wait_for("response.output_audio.delta")
     assert "server_event_seq" not in delta
     assert ws.types().index("session.resync_required") < ws.types().index("response.output_audio.delta")
+    receipt = await _next_command(handle, commands.AudioWritten)
+    assert isinstance(receipt, commands.AudioWritten) and receipt.sequence == 1 and receipt.samples == 150
+    assert handle.commands == [receipt]
 
     ws.disconnect()
     await asyncio.wait_for(task, timeout=2.0)

@@ -83,6 +83,18 @@ class DuplexCommand(RealtimeCommand):
         return data
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AudioWritten(DuplexCommand):
+    """传输层内部回执，不在 Realtime 客户端命令映射中；不是 playback.ack。"""
+
+    type: ClassVar[str] = "internal.audio_written"
+    response_id: str
+    epoch: int
+    sequence: int
+    samples: int
+    sent_at: float
+
+
 # ---- GA commands ----
 
 

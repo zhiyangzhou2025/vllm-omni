@@ -69,6 +69,11 @@ _MINIMAL_PAYLOADS: dict[str, tuple[dict[str, object], type[DuplexCommand]]] = {
 }
 
 
+def test_audio_write_receipt_is_not_a_realtime_client_command():
+    with pytest.raises(DuplexCommandError):
+        command_from_realtime({"type": "internal.audio_written", "response_id": "r", "sequence": 1, "samples": 24})
+
+
 def test_every_realtime_command_type_has_a_mapping_case():
     assert set(_MINIMAL_PAYLOADS) == set(REALTIME_COMMAND_TYPES)
 

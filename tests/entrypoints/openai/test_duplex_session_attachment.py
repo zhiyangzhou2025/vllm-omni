@@ -31,6 +31,7 @@ async def test_audio_invalidated_while_waiting_for_send_is_not_sequenced_or_jour
     output = DuplexOutputBuffer(max_bytes=4096, max_events=8)
     sent: list[dict[str, object]] = []
     accepted = mocker.Mock()
+    written = mocker.Mock()
 
     await registry.create("s", send=mocker.AsyncMock(side_effect=sent.append), close=mocker.AsyncMock())
     audio = AudioDelta(session_id="s", response_id="r", epoch=0, delta="AAAA")
@@ -40,7 +41,12 @@ async def test_audio_invalidated_while_waiting_for_send_is_not_sequenced_or_jour
     async with state.outbound_lock:
         delivery = asyncio.create_task(
             registry.send_event(
-                "s", audio.to_realtime(), journal=journal, on_accepted=accepted, event_guard=lambda: output.guard(audio)
+                "s",
+                audio.to_realtime(),
+                journal=journal,
+                on_accepted=accepted,
+                on_sent=written,
+                event_guard=lambda: output.guard(audio),
             )
         )
         await asyncio.sleep(0)
@@ -48,6 +54,7 @@ async def test_audio_invalidated_while_waiting_for_send_is_not_sequenced_or_jour
         output.invalidate("r", through_epoch=0)
     assert await delivery is None
     accepted.assert_not_called()
+    written.assert_not_called()
     done = ResponseDone(response_id="r", response={"status": "cancelled"})
     await registry.send_event("s", done.to_realtime())
     assert [(entry["type"], entry["server_event_seq"]) for entry in sent] == [("response.done", 1)]
@@ -159,6 +166,7 @@ def test_event_journal_overflow_is_explicit_and_does_not_evict_silently() -> Non
 async def test_registry_failed_send_is_accepted_only_when_journaled(mocker, journal: bool) -> None:
     registry = DuplexSessionAttachmentRegistry(replay_ttl_s=60.0, replay_max_bytes_per_session=4096)
     accepted = mocker.Mock()
+    sent = mocker.Mock()
     expected_calls = [mocker.call()] if journal else []
 
     async def failing_send(payload):
@@ -173,9 +181,11 @@ async def test_registry_failed_send_is_accepted_only_when_journaled(mocker, jour
             {"type": "response.audio.delta", "delta": "AAAA"},
             journal=journal,
             on_accepted=accepted,
+            on_sent=sent,
         )
 
     assert accepted.call_args_list == expected_calls
+    sent.assert_not_called()
 
 
 @pytest.mark.asyncio

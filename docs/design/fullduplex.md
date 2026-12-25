@@ -2122,7 +2122,10 @@ cancels its tasks and releases its recordings.
    event acks) are answered locally;
 4. writer pump (session-scoped, survives reconnects): `async for ev in
    handle.events(): attachment.send_event(ev.to_realtime())`, journaling
-   for replay until the journal overflows (`session.resync_required`);
+   for replay until the journal overflows (`session.resync_required`). Audio
+   explicitly tagged for write receipts gets an internal, response-scoped
+   receipt after a successful live WebSocket write. Journal acceptance and
+   replay do not generate receipts, and a write is not a playback ACK;
 5. disconnect: a resumable session is detached (`attachment.detach` +
    `omni.detach_session`, engine-owned grace); a superseded socket's
    disconnect is a no-op; a non-resumable session is closed. Takeover sends

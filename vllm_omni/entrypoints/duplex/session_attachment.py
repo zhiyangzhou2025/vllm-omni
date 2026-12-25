@@ -287,6 +287,7 @@ class DuplexSessionAttachmentRegistry:
         *,
         journal: bool = True,
         on_accepted: Callable[[], None] | None = None,
+        on_sent: Callable[[], None] | None = None,
         event_guard: Callable[[], AbstractContextManager[bool]] | None = None,
     ) -> JournalEntry | None:
         """Sequence and dispatch one event to the current attachment.
@@ -298,7 +299,9 @@ class DuplexSessionAttachmentRegistry:
         ``on_accepted`` runs synchronously once the event is journaled, or
         after a successful transport send when journaling is disabled. A later
         send failure cannot undo acceptance into the journal. Detached,
-        non-journaled events do not invoke it. The callback must not raise.
+        non-journaled events do not invoke it. ``on_sent`` runs synchronously
+        only after a successful live send, never on replay. Neither callback
+        may raise.
         """
         async with self._lock:
             state = self._require(session_id)
@@ -319,6 +322,8 @@ class DuplexSessionAttachmentRegistry:
                 on_accepted()
             if attachment is not None:
                 await attachment.send(wire_payload)
+                if on_sent is not None:
+                    on_sent()
                 if entry is None and on_accepted is not None:
                     on_accepted()
             return entry

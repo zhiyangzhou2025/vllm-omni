@@ -24,6 +24,7 @@ from vllm_omni.engine.duplex.config import DuplexSessionState
 from vllm_omni.engine.duplex.events import (
     DOMAIN_TERMINAL_EVENTS,
     MODEL_OUTPUT_EVENTS,
+    AudioDelta,
     DuplexEvent,
     ResponseDone,
     error_event,
@@ -36,6 +37,7 @@ from vllm_omni.engine.duplex.realtime_events import (
 )
 from vllm_omni.engine.duplex.session import overlap_policy
 from vllm_omni.engine.duplex.session.context import DuplexSessionContext
+from vllm_omni.engine.duplex.session.write_receipts import AudioWriteReceipts
 
 
 def session_auto_responds(capabilities: object, extra_body: object) -> bool:
@@ -62,6 +64,7 @@ class SessionEmitter:
         self._ctx = ctx
         self._promote_deferred_overlap = promote_deferred_overlap
         self._projector: RealtimeProjectionState | None = ctx.session.projector
+        self.write_receipts = AudioWriteReceipts(ctx.session)
 
     # ------------------------------------------------------------------ #
     # Projection state                                                   #
@@ -99,6 +102,8 @@ class SessionEmitter:
     # ------------------------------------------------------------------ #
 
     def emit_events(self, events: list[DuplexEvent]) -> None:
+        if self.write_receipts.bound:
+            events = [self.write_receipts.tag(event) if isinstance(event, AudioDelta) else event for event in events]
         self._ctx.manager.emit(self._ctx.session, events)
 
     def fail_output(self, message: str, *, response_id: str | None, terminal: ResponseDone | None) -> list[DuplexEvent]:

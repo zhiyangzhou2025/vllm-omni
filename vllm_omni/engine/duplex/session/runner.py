@@ -42,6 +42,7 @@ from vllm_omni.engine.duplex.commands import (
     AckPlayback,
     AppendAudio,
     AppendText,
+    AudioWritten,
     BargeIn,
     CancelFunctionCall,
     CancelInput,
@@ -1304,6 +1305,9 @@ class DuplexSessionRunner:
     # ------------------------------------------------------------------ #
 
     async def _on_command(self, command: DuplexCommand) -> None:
+        if isinstance(command, AudioWritten):
+            self.out.write_receipts.receive(command)
+            return
         session = self.session
         projector = self._require_projector()
         if isinstance(command, AppendAudio):

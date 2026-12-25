@@ -16,10 +16,16 @@ import pytest
 from vllm.v1.engine.exceptions import EngineDeadError
 
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
-from vllm_omni.engine.duplex.commands import AppendAudio, AppendText, ClearOutputAudio, UpdateSession
+from vllm_omni.engine.duplex.commands import AppendAudio, AppendText, AudioWritten, ClearOutputAudio, UpdateSession
 from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexSessionConfig
 from vllm_omni.engine.duplex.delivery import DuplexOutputBuffer
-from vllm_omni.engine.duplex.events import AudioDelta, OutputAudioCleared, SessionClosed, SessionCreated
+from vllm_omni.engine.duplex.events import (
+    AudioDelta,
+    OutputAudioCleared,
+    ReceiptedAudioDelta,
+    SessionClosed,
+    SessionCreated,
+)
 from vllm_omni.engine.duplex.messages import DuplexControlResultMessage, DuplexSessionError, DuplexSessionEventMessage
 from vllm_omni.engine.duplex.process_engine import (
     _QUEUE_BYTES,
@@ -82,6 +88,28 @@ class FakeEngine:
                     audio_end_ms=1000,
                     unit_end_ms=1000,
                     units=({"end_ms": 1000, "decision": "listen"},),
+                )
+            )
+        elif isinstance(command, AppendAudio) and command.event_id == "receipt-probe":
+            buffer.put(
+                ReceiptedAudioDelta(
+                    session_id=session_id,
+                    response_id="receipt-response",
+                    epoch=3,
+                    delta="AAA=",
+                    sample_rate_hz=24000,
+                    write_sequence=5,
+                    write_samples=1,
+                )
+            )
+        elif isinstance(command, AudioWritten):
+            buffer.put(
+                InputProcessed(
+                    input_index=1,
+                    trigger=command.type,
+                    audio_end_ms=0,
+                    unit_end_ms=0,
+                    units=({"receipt": command.payload()},),
                 )
             )
         elif isinstance(command, AppendAudio):
@@ -326,6 +354,33 @@ def test_spawned_client_delivers_input_processed_event():
             assert ack.audio_end_ms == ack.unit_end_ms == 1000
             assert ack.units == ({"end_ms": 1000, "decision": "listen"},)
             await client.check_health_async()
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
+
+
+def test_spawned_client_transports_audio_receipt_fields_in_both_directions():
+    async def run():
+        client = make_client()
+        buffer = DuplexOutputBuffer(max_bytes=1024, max_events=8)
+        try:
+            await client.open_session_async("s", DuplexSessionConfig(), output_buffer=buffer)
+            assert isinstance(await asyncio.wait_for(buffer.get(), 5), SessionCreated)
+            await client.submit_command_async("s", AppendAudio(audio=b"pcm", event_id="receipt-probe"))
+            delta = await asyncio.wait_for(buffer.get(), 5)
+            assert isinstance(delta, ReceiptedAudioDelta)
+            assert "write_sequence" not in delta.to_realtime()
+            assert (delta.write_sequence, delta.write_samples, delta.epoch, delta.response_id) == (
+                5,
+                1,
+                3,
+                "receipt-response",
+            )
+            receipt = AudioWritten(response_id="receipt-response", epoch=3, sequence=5, samples=1, sent_at=12.5)
+            await client.submit_command_async("s", receipt)
+            result = await asyncio.wait_for(buffer.get(), 5)
+            assert isinstance(result, InputProcessed) and result.units == ({"receipt": receipt.payload()},)
         finally:
             await client.aclose()
 

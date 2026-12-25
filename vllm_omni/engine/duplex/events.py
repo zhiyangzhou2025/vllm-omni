@@ -18,12 +18,14 @@ be dropped as stale is a runtime decision.
 ``DuplexEvent`` is re-exported as the name the engine and the clients already
 use. It is an alias of
 :class:`~vllm_omni.protocol.realtime.events.RealtimeEvent`, not a subclass,
-because an event has no engine-internal half --- what the session emits is
-exactly what the socket sends. A *command* does have one (``payload()`` renders
-the runner's mailbox), which is why ``DuplexCommand`` is a real class.
+so typed events can render directly to the wire. The opt-in audio write
+receipt fields travel with the event over engine IPC but are not rendered.
+Commands have a separate mailbox rendering (``payload()``).
 """
 
 from __future__ import annotations
+
+from dataclasses import dataclass
 
 from vllm_omni.protocol.duplex.errors import REALTIME_ERROR_TYPES_BY_CODE
 from vllm_omni.protocol.duplex.events import (
@@ -75,6 +77,20 @@ from vllm_omni.protocol.duplex.events import (
     error_event,
     new_event_id,
 )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ReceiptedAudioDelta(AudioDelta):
+    """仅在 IPC 携带顺序号和样本数，对客户端仍是原有 AudioDelta。"""
+
+    write_sequence: int
+    write_samples: int
+
+    def _wire_fields(self) -> dict[str, object]:
+        data = AudioDelta._wire_fields(self)
+        del data["write_sequence"], data["write_samples"]
+        return data
+
 
 #: Internal events that terminate a response/session and must never be dropped as stale.
 DOMAIN_TERMINAL_EVENTS = frozenset(

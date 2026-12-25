@@ -390,6 +390,9 @@ class _DuplexProcessWorker:
                     try:
                         await self.engine.submit_command_async(session_id, command)
                     except Exception as exc:
+                        if isinstance(command, commands.AudioWritten):
+                            logger.warning("Duplex audio write receipt rejected for %s: %s", session_id, exc)
+                            continue
                         await self.send_event(
                             session_id,
                             error_event(
