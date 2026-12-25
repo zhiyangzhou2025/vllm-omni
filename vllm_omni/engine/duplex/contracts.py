@@ -168,6 +168,10 @@ class DuplexStagePort(ABC):
     @abstractmethod
     async def submit(self, submission: DuplexStageSubmission) -> DuplexStageSubmissionResult: ...
 
+    async def append_text_input(self, context: DuplexStageRequestContext, token_ids: list[int], *, final: bool) -> None:
+        """Append conditioning tokens to the submitted entry stage under its original fence."""
+        raise NotImplementedError("This duplex stage port does not support incremental text input")
+
     @abstractmethod
     async def cleanup(self, request_ids: list[str], *, abort: bool = False) -> None: ...
 

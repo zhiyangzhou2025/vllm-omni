@@ -30,6 +30,7 @@ from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.core.sched.duplex_stage_work import stage_work_rows
 from vllm_omni.core.sched.window_policy import duplex_window_replay_enabled
 from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreRequest
+from vllm_omni.engine.duplex.config import DuplexSessionState
 from vllm_omni.engine.duplex.contracts import (
     DuplexFence,
     DuplexInputCapacity,
@@ -51,7 +52,7 @@ from vllm_omni.engine.duplex.replica_placement import DuplexReplicaPlacement
 from vllm_omni.engine.duplex.session.engine_session import DuplexFenceMismatchError
 from vllm_omni.engine.duplex.session.manager import DuplexSessionManager
 from vllm_omni.engine.duplex.session.perf_ledger import with_perf_chunk
-from vllm_omni.engine.messages import EngineQueueMessage, OutputMessage
+from vllm_omni.engine.messages import EngineQueueMessage, OutputMessage, TextInputUpdate
 from vllm_omni.engine.orchestrator import (
     Orchestrator,
     OrchestratorRequestState,
@@ -965,6 +966,29 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             stage_id=context.stage_id,
             replica_id=replica_id,
         )
+
+    async def append_text_input(self, context: DuplexStageRequestContext, token_ids: list[int], *, final: bool) -> None:
+        request_id = context.request_id
+        state = self.request_states.get(request_id)
+        runner = self.session_manager.runners.get(context.session_id)
+        if (
+            not isinstance(state, DuplexOrchestratorRequestState)
+            or state.private_output
+            or state.session_id != context.session_id
+            or state.entry_stage_id != context.stage_id
+            or state.final_stage_id != context.final_stage_id
+            or state.fence != context.fence
+            or state.stage_fences.get(context.stage_id) != context.fence
+            or state.config_generation != context.config_generation
+            or runner is None
+            or runner.closing
+            or runner.session.state != DuplexSessionState.OPEN
+            or runner.session.fence != context.fence
+            or runner.session.config_generation != context.config_generation
+        ):
+            raise RuntimeError("No current duplex entry request for text input append")
+        update = TextInputUpdate(request_id=request_id, token_ids=list(token_ids), final=final)
+        await self.stage_pools[state.entry_stage_id].append_text(update)
 
     @staticmethod
     def _partial_forward_source_stage(plan: PartialStageForward, stage_id: int) -> int:

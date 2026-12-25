@@ -580,6 +580,58 @@ async def test_nonzero_entry_stage_retains_direct_entry_routing(mocker):
 
 
 @pytest.mark.asyncio
+async def test_duplex_incremental_text_routes_only_to_current_entry_replica(mocker):
+    orchestrator, clients, rpc, _ = _build(stages=3)
+    updates = [
+        mocker.patch.object(client, "append_text_async", new_callable=mocker.AsyncMock, create=True)
+        for client in clients
+    ]
+    try:
+        assert (await _open(orchestrator, rpc)).ok
+        session = orchestrator.session_manager.runners[SESSION_ID].session
+        context = DuplexStageRequestContext(
+            request_id=duplex_resource_request_id(session.fence, "tts"),
+            session_id=SESSION_ID,
+            fence=session.fence,
+            stage_id=1,
+            final_stage_id=2,
+            config_generation=session.config_generation,
+            sampling_params=orchestrator.sampling_defaults(),
+        )
+        orchestrator.ensure_request(context)
+        with pytest.raises(RuntimeError, match="No current duplex entry request"):
+            await orchestrator.append_text_input(context, [9], final=False)
+
+        async def build_request(request_id, stage_id, prompt, params, *, resumable):
+            return build_engine_core_request_from_tokens(request_id, prompt, params, resumable=resumable)
+
+        mocker.patch.object(orchestrator, "_build_next_stage_request", side_effect=build_request)
+        await orchestrator.submit(DuplexStageSubmission(context, {"prompt_token_ids": [1]}, False, resumable=False))
+        await orchestrator.append_text_input(context, [2, 3], final=False)
+        await orchestrator.append_text_input(context, [], final=True)
+        assert [(msg.request_id, msg.token_ids, msg.final) for (msg,), _ in updates[1].await_args_list] == [
+            (context.request_id, [2, 3], False),
+            (context.request_id, [], True),
+        ]
+        updates[0].assert_not_awaited()
+        updates[2].assert_not_awaited()
+
+        for stale in (
+            replace(context, stage_id=2),
+            replace(context, session_id="other"),
+            replace(context, config_generation=context.config_generation + 1),
+        ):
+            with pytest.raises(RuntimeError, match="No current duplex entry request"):
+                await orchestrator.append_text_input(stale, [9], final=False)
+        session.turn_id += 1
+        with pytest.raises(RuntimeError, match="No current duplex entry request"):
+            await orchestrator.append_text_input(context, [9], final=False)
+        assert updates[1].await_count == 2
+    finally:
+        await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["success", "failure", "cancel"])
 async def test_ephemeral_prewarm_does_not_hold_stage_input_lock(ephemeral_submissions, mocker, outcome):
     orchestrator, clients, submissions, _ = ephemeral_submissions
