@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Literal
 from vllm.logger import init_logger
 
 from .audio_input import SophonAudioInput, TurnInputEvent
-from .turn import TurnCheck, turn_question
+from .turn import TurnAction, TurnCheck, turn_question
 
 if TYPE_CHECKING:
     import numpy as np
@@ -35,7 +35,7 @@ class SophonTurnDriver:
         *,
         language: Literal["zh", "en"],
         last_said: Callable[[], str],
-        on_action: Callable[[TurnInputEvent], None],
+        on_action: Callable[[TurnInputEvent], np.ndarray | None],
         check_timeout_s: float,
     ) -> None:
         self._stage = stage
@@ -49,7 +49,10 @@ class SophonTurnDriver:
     def feed(self, pcm: np.ndarray) -> None:
         for event in self._input.feed(pcm):
             if not isinstance(event.action, TurnCheck):
-                self._on_action(event)
+                previous = self._on_action(event)
+                if previous is not None:
+                    assert event.action == TurnAction.SPEECH_STARTED
+                    self._input.merge_at_onset(previous)
                 continue
             assert event.audio is not None
             assert self._task is None

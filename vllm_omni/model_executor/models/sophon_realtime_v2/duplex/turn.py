@@ -112,6 +112,11 @@ class SophonTurnPolicy:
         self._check = None
         self._clear_turn()
 
+    def merge_at_onset(self, frames: int) -> None:
+        """The gateway counts the entire prior turn, including pauses, as speech."""
+        assert self._active and self._speech == _ONSET_FRAMES
+        self._speech += frames
+
     def advance(self, voiced: bool) -> list[TurnAction | TurnCheck]:
         if not self._active:
             self._onset = self._onset + 1 if voiced else 0

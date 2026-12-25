@@ -15,6 +15,7 @@ from .turn import SophonTurnPolicy, TurnAction, TurnCheck
 SOPHON_INPUT_RATE = 16_000
 _FRAME_SAMPLES = 320
 _PREROLL_FRAMES = 30
+_MAX_MERGED_FRAMES = 6000
 _INITIAL_NOISE = 0.003
 
 
@@ -63,6 +64,13 @@ class SophonAudioInput:
                     self._frames = list(self._preroll)
                     self._preroll.clear()
                 yield self._event(action)
+
+    def merge_at_onset(self, previous: np.ndarray) -> None:
+        """Prepend a released snapshot before consuming the next incoming frame."""
+        frames = previous.reshape(-1, _FRAME_SAMPLES)
+        self._policy.merge_at_onset(len(frames))
+        keep = _MAX_MERGED_FRAMES - len(self._frames)
+        self._frames[:0] = list(frames[-keep:].copy())
 
     def complete(self, check: TurnCheck, finished: float | None) -> TurnInputEvent | None:
         action = self._policy.complete(check, finished)

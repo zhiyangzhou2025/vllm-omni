@@ -63,6 +63,20 @@ def test_input_ignores_short_noise_and_fallback_keeps_the_current_audio():
     assert audio.complete(check.action, 1.0) is None
 
 
+def test_merge_caps_previous_audio_at_onset_and_keeps_input_clock():
+    audio = SophonAudioInput()
+    previous = np.repeat(np.linspace(0, 1, 6001, dtype=np.float32), 320)
+    onset = _frames(3, 0.1)
+    [started] = list(audio.feed(onset))
+    assert started.action == TurnAction.SPEECH_STARTED
+    audio.merge_at_onset(previous)
+    assert not list(audio.feed(_frames(9, 0)))
+    spec, check = list(audio.feed(_frames(1, 0)))
+    assert spec.action == TurnAction.START_SPECULATION and isinstance(check.action, TurnCheck)
+    assert spec.end_sample == 13 * 320
+    np.testing.assert_array_equal(spec.audio, np.concatenate((previous[4 * 320 :], onset, _frames(10, 0))))
+
+
 def test_input_clear_drops_partial_frame_and_preserves_clock():
     audio = SophonAudioInput()
     partial = np.full(100, 0.2, dtype=np.float32)

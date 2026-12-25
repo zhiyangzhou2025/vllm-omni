@@ -28,6 +28,11 @@ logger = init_logger(__name__)
 class ReplyOutput(ABC):
     """One released response. Never shared between successive replies."""
 
+    @property
+    @abstractmethod
+    def sent_seconds(self) -> float:
+        """Duration delivered to the client, not generated or queued audio."""
+
     @abstractmethod
     async def append(self, text: str) -> None:
         """Accept one new clause, applying backpressure if needed."""
@@ -86,9 +91,16 @@ class SophonReplies:
     def last_said(self) -> str:
         return self._history[-1].assistant if self._history else ""
 
-    def on_action(self, event: TurnInputEvent) -> None:
+    def on_action(self, event: TurnInputEvent) -> np.ndarray | None:
+        """Only a new onset may return PCM to prepend to the current input."""
         if event.action == TurnAction.SPEECH_STARTED:
-            self.cancel()
+            reply = self._current
+            if reply is not None:
+                sent = reply.output.sent_seconds if reply.output is not None else 0.0
+                if sent < 8.0 and reply.release_audio is not None:
+                    self.cancel(merged=True)
+                    return reply.release_audio
+                self.cancel()
         elif event.action == TurnAction.CANCEL_SPECULATION:
             if self._current is not None and not self._current.released.is_set():
                 self.cancel()
@@ -100,6 +112,7 @@ class SophonReplies:
             reply = self._current or self._start(event.audio)
             reply.release_audio = event.audio
             reply.released.set()
+        return None
 
     def _start(self, audio: np.ndarray) -> _Reply:
         assert self._current is None
@@ -110,18 +123,18 @@ class SophonReplies:
         reply.task.add_done_callback(self._tasks.discard)
         return reply
 
-    def cancel(self) -> None:
+    def cancel(self, *, merged: bool = False) -> None:
         reply = self._current
         if reply is None:
             return
-        self._retire(reply)
+        self._retire(reply, merged=merged)
         reply.task.cancel()
         if reply.output is not None:
             reply.output.abort(failed=False)
 
-    def _retire(self, reply: _Reply) -> None:
+    def _retire(self, reply: _Reply, *, merged: bool = False) -> None:
         self._current = None
-        if reply.released.is_set() and reply.spoken.strip():
+        if not merged and reply.released.is_set() and reply.spoken.strip():
             self._history.append(SpokenTurn(reply.user, reply.spoken.strip()))
 
     async def close(self) -> None:

@@ -19,6 +19,8 @@ def _pcm(voiced, silent=0):
 
 
 class _Output(ReplyOutput):
+    sent_seconds = 0.0
+
     def __init__(self, events):
         self.events = events
         self.events.append("open")
@@ -41,6 +43,7 @@ class _Output(ReplyOutput):
 class _Session:
     def __init__(self):
         self.events = []
+        self.opened = asyncio.Event()
         self.thoughts = asyncio.Queue()
         self.clauses = asyncio.Queue()
         self.checks = asyncio.Queue()
@@ -58,6 +61,7 @@ class _Session:
 
     def open_output(self):
         self.output = _Output(self.events)
+        self.opened.set()
         return self.output
 
     async def classify(self, question, audio, *, timeout_s):
@@ -177,6 +181,42 @@ async def test_speculative_failure_is_private_and_release_starts_new_reply(sessi
     clause.set_exception(RuntimeError("released"))
     await asyncio.wait_for(task, 1)
     assert s.events == ["error"] and not s.replies.last_said()
+
+
+@pytest.mark.parametrize("sent, merge", [(7.999, True), (8.0, False)])
+async def test_barge_in_during_drain_uses_delivered_duration_and_full_release_audio(session, sent, merge):
+    s = session
+    initial = _pcm(15, 10)
+    s.driver.feed(initial)
+    *_, clause = await asyncio.wait_for(s.clauses.get(), 1)
+    await s.release()
+    old = s.replies._current.task
+    clause.set_result(SpeakerClause("Previous.", True))
+    await asyncio.wait_for(s.opened.wait(), 1)
+    await asyncio.wait_for(s.output.draining.wait(), 1)
+    s.output.sent_seconds = sent
+    new = _pcm(15, 3)
+    s.driver.feed(new)
+    assert s.events == ["open", "Previous.", "final", "cancelled"]
+    user, history, _, _ = await asyncio.wait_for(s.clauses.get(), 1)
+    await asyncio.gather(old, return_exceptions=True)
+    assert old.cancelled()
+    np.testing.assert_array_equal(user.audio, np.concatenate((initial, new)) if merge else new)
+    assert [turn.assistant for turn in history] == ([] if merge else ["Previous."])
+    assert s.replies.last_said() == ("" if merge else "Previous.")
+
+
+async def test_barge_in_before_first_output_reuses_speech_count_and_preroll(session):
+    s = session
+    initial = _pcm(15, 10)
+    s.driver.feed(initial)
+    *_, old_clause = await asyncio.wait_for(s.clauses.get(), 1)
+    await s.release()
+    new = np.concatenate((_pcm(0, 4), _pcm(3, 3)))
+    s.driver.feed(new)
+    user, history, _, _ = await asyncio.wait_for(s.clauses.get(), 1)
+    assert old_clause.cancelled() and not history and not s.events
+    np.testing.assert_array_equal(user.audio, np.concatenate((initial, new)))
 
 
 async def test_first_empty_clause_waits_for_release_and_thought_progress(session):
