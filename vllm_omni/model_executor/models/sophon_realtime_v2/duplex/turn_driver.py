@@ -37,9 +37,10 @@ class SophonTurnDriver:
         last_said: Callable[[], str],
         on_action: Callable[[TurnInputEvent], np.ndarray | None],
         check_timeout_s: float,
+        audio_input: SophonAudioInput | None = None,
     ) -> None:
         self._stage = stage
-        self._input = SophonAudioInput()
+        self._input = SophonAudioInput() if audio_input is None else audio_input
         self._language = language
         self._last_said = last_said
         self._on_action = on_action

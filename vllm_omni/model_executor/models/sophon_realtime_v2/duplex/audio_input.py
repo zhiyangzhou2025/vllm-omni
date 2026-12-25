@@ -16,6 +16,8 @@ SOPHON_INPUT_RATE = 16_000
 _FRAME_SAMPLES = 320
 _PREROLL_FRAMES = 30
 _MAX_MERGED_FRAMES = 6000
+_DEFAULT_MAX_TURN_FRAMES = 9000
+_LIMIT_RECOVERY_FRAMES = 30
 _INITIAL_NOISE = 0.003
 
 
@@ -34,7 +36,11 @@ class SophonAudioInput:
     be longer than the one given to the speculative reply or to the check.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_turn_frames: int = _DEFAULT_MAX_TURN_FRAMES) -> None:
+        if max_turn_frames <= _PREROLL_FRAMES:
+            raise ValueError("Sophon turn limit must exceed the preroll")
+        self._max_turn_frames = max_turn_frames
+        self._discarding = False
         self._policy = SophonTurnPolicy()
         self._preroll: deque[np.ndarray] = deque(maxlen=_PREROLL_FRAMES)
         self._frames: list[np.ndarray] = []
@@ -53,6 +59,22 @@ class SophonAudioInput:
             self._end_sample += _FRAME_SAMPLES
             rms = float(np.sqrt(np.mean(frame * frame) + 1e-12))
             voiced = rms > max(0.01, 4.0 * self._noise)
+            if self._discarding:
+                # Do not treat a continuation of an over-limit utterance as a new turn.
+                if voiced:
+                    self._preroll.clear()
+                else:
+                    self._preroll.append(frame)
+                    self._discarding = len(self._preroll) < _LIMIT_RECOVERY_FRAMES
+                continue
+            if len(self._frames) == self._max_turn_frames:
+                self._policy.discard_turn()
+                self._frames.clear()
+                self._discarding = True
+                if not voiced:
+                    self._preroll.append(frame)
+                yield self._event(TurnAction.INPUT_LIMIT)
+                continue
             if self._frames:
                 self._frames.append(frame)
             else:
@@ -68,9 +90,13 @@ class SophonAudioInput:
     def merge_at_onset(self, previous: np.ndarray) -> None:
         """Prepend a released snapshot before consuming the next incoming frame."""
         frames = previous.reshape(-1, _FRAME_SAMPLES)
+        keep = min(_MAX_MERGED_FRAMES, self._max_turn_frames) - len(self._frames)
+        if keep <= 0:
+            return
+        retained = frames[-keep:]
+        # Preserve the reference's pre-truncation speech count for ordinary merges.
         self._policy.merge_at_onset(len(frames))
-        keep = _MAX_MERGED_FRAMES - len(self._frames)
-        self._frames[:0] = list(frames[-keep:].copy())
+        self._frames[:0] = list(retained.copy())
 
     def complete(self, check: TurnCheck, finished: float | None) -> TurnInputEvent | None:
         action = self._policy.complete(check, finished)
@@ -79,6 +105,7 @@ class SophonAudioInput:
     def clear(self) -> None:
         """Drop partial audio and invalidate outstanding checks without rewinding the input clock."""
         self._policy.reset()
+        self._discarding = False
         self._frames.clear()
         self._preroll.clear()
         self._end_sample += self._tail.size

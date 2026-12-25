@@ -71,6 +71,7 @@ _ONSET_FRAMES = 3
 class TurnAction(Enum):
     SPEECH_STARTED = auto()
     DISCARD_SHORT = auto()
+    INPUT_LIMIT = auto()
     START_SPECULATION = auto()
     CANCEL_SPECULATION = auto()
     RELEASE_MODEL = auto()
@@ -108,8 +109,12 @@ class SophonTurnPolicy:
 
     def reset(self) -> None:
         """Forget pending work when the caller clears or closes input."""
-        self._generation += 1
         self._check = None
+        self.discard_turn()
+
+    def discard_turn(self) -> None:
+        """Discard this turn without freeing a classifier request still running."""
+        self._generation += 1
         self._clear_turn()
 
     def merge_at_onset(self, frames: int) -> None:

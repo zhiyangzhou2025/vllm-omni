@@ -87,6 +87,39 @@ def test_input_clear_drops_partial_frame_and_preserves_clock():
     assert started.end_sample == 100 + 3 * 320
 
 
+def test_input_limit_discards_turn_and_retains_classifier_slot_until_completion():
+    audio = SophonAudioInput(max_turn_frames=60)
+    _, speculative, pending = list(audio.feed(np.concatenate((_frames(15, 0.1), _frames(10, 0)))))
+    assert speculative.action == TurnAction.START_SPECULATION
+    assert isinstance(pending.action, TurnCheck)
+    resumed, limit = list(audio.feed(_frames(80, 0.2)))
+    assert resumed.action == TurnAction.CANCEL_SPECULATION
+    assert limit.action == TurnAction.INPUT_LIMIT and limit.audio is None
+    assert limit.end_sample == 61 * 320
+    # A shorter silence does not turn the rest of this utterance into new input.
+    assert not list(audio.feed(np.concatenate((_frames(29, 0), _frames(40, 0.2)))))
+    assert not list(audio.feed(_frames(30, 0)))
+    started, speculation = list(audio.feed(np.concatenate((_frames(15, 0.1), _frames(10, 0)))))
+    assert started.action == TurnAction.SPEECH_STARTED
+    assert speculation.action == TurnAction.START_SPECULATION
+    assert audio.complete(pending.action, 1.0) is None
+    [next_check] = list(audio.feed(_frames(1, 0)))
+    assert isinstance(next_check.action, TurnCheck)
+    assert audio.complete(next_check.action, 0.8).action == TurnAction.RELEASE_MODEL
+
+
+def test_input_limit_can_recover_and_offer_an_uncontaminated_snapshot():
+    audio = SophonAudioInput(max_turn_frames=60)
+    events = list(audio.feed(_frames(100, 0.25)))
+    assert [event.action for event in events] == [TurnAction.SPEECH_STARTED, TurnAction.INPUT_LIMIT]
+    pcm = np.concatenate((_frames(30, 0), _frames(15, 0.05), _frames(10, 0)))
+    started, speculation, check = list(audio.feed(pcm))
+    assert started.end_sample == 133 * 320
+    assert speculation.action == TurnAction.START_SPECULATION
+    assert isinstance(check.action, TurnCheck)
+    np.testing.assert_array_equal(check.audio, pcm[3 * 320 :])
+
+
 @pytest.mark.parametrize("pcm", [np.ones((2, 3)), np.ones(320), np.full(320, np.nan, dtype=np.float32)])
 def test_input_rejects_pcm_outside_the_decoded_contract(pcm):
     audio = SophonAudioInput()

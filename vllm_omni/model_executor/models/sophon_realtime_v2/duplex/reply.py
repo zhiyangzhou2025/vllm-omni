@@ -129,7 +129,7 @@ class SophonReplies:
                     self.cancel(merged=True)
                     return reply.release_audio
                 self.cancel()
-        elif event.action == TurnAction.CANCEL_SPECULATION:
+        elif event.action in (TurnAction.CANCEL_SPECULATION, TurnAction.INPUT_LIMIT):
             if self._current is not None and not self._current.released.is_set():
                 self.cancel()
         elif event.action == TurnAction.START_SPECULATION:

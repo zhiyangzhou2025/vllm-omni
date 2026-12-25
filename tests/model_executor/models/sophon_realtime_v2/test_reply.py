@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 import pytest_asyncio
 
+from vllm_omni.model_executor.models.sophon_realtime_v2.duplex.audio_input import SophonAudioInput
 from vllm_omni.model_executor.models.sophon_realtime_v2.duplex.reply import ReplyOutput, SophonReplies
 from vllm_omni.model_executor.models.sophon_realtime_v2.duplex.stage0 import SpeakerClause
 from vllm_omni.model_executor.models.sophon_realtime_v2.duplex.turn_driver import SophonTurnDriver
@@ -42,7 +43,7 @@ class _Output(ReplyOutput):
 
 
 class _Session:
-    def __init__(self):
+    def __init__(self, *, audio_input=None):
         self.events = []
         self.opened = asyncio.Event()
         self.thoughts = asyncio.Queue()
@@ -57,7 +58,12 @@ class _Session:
             on_failure=lambda: self.events.append("error"),
         )
         self.driver = SophonTurnDriver(
-            self, language="zh", last_said=self.replies.last_said, on_action=self.replies.on_action, check_timeout_s=1
+            self,
+            language="zh",
+            last_said=self.replies.last_said,
+            on_action=self.replies.on_action,
+            check_timeout_s=1,
+            audio_input=audio_input,
         )
 
     def open_output(self):
@@ -316,3 +322,22 @@ async def test_first_empty_clause_waits_for_release_and_thought_progress(session
     await s.release()
     _, _, args, _ = await asyncio.wait_for(s.clauses.get(), 1)
     assert args["thought"] == "more" and not s.events
+
+
+async def test_input_limit_withdraws_private_speculation_without_opening_response():
+    session = _Session(audio_input=SophonAudioInput(max_turn_frames=60))
+    try:
+        session.driver.feed(_pcm(15, 10))
+        _, _, _, _, thought = await asyncio.wait_for(session.thoughts.get(), 1)
+        _, _, _, clause = await asyncio.wait_for(session.clauses.get(), 1)
+        check = await asyncio.wait_for(session.checks.get(), 1)
+        session.driver.feed(_pcm(100, 0))
+        check.set_result((1.0, 0.0))
+        async with asyncio.timeout(1):
+            while not thought.cancelled() or not clause.cancelled():
+                await asyncio.sleep(0)
+        assert session.driver._task is None
+        assert not session.events and not session.replies.last_said()
+    finally:
+        await session.driver.clear()
+        await session.replies.close()
