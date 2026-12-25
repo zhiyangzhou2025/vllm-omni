@@ -1,0 +1,194 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+import asyncio
+
+import numpy as np
+import pytest
+import pytest_asyncio
+
+from vllm_omni.model_executor.models.sophon_realtime_v2.duplex.reply import ReplyOutput, SophonReplies
+from vllm_omni.model_executor.models.sophon_realtime_v2.duplex.stage0 import SpeakerClause
+from vllm_omni.model_executor.models.sophon_realtime_v2.duplex.turn_driver import SophonTurnDriver
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.asyncio]
+
+
+def _pcm(voiced, silent=0):
+    return np.repeat(np.array([0.05] * voiced + [0.0] * silent, dtype=np.float32), 320)
+
+
+class _Output(ReplyOutput):
+    def __init__(self, events):
+        self.events = events
+        self.events.append("open")
+        self.draining = asyncio.Event()
+        self.drained = asyncio.Event()
+
+    async def append(self, text):
+        self.events.append(text)
+
+    async def finish(self):
+        self.events.append("final")
+        self.draining.set()
+        await self.drained.wait()
+        self.events.append("done")
+
+    def abort(self, *, failed):
+        self.events.append("failed" if failed else "cancelled")
+
+
+class _Session:
+    def __init__(self):
+        self.events = []
+        self.thoughts = asyncio.Queue()
+        self.clauses = asyncio.Queue()
+        self.checks = asyncio.Queue()
+        self.replies = SophonReplies(
+            self,
+            identity="identity",
+            instructions="instructions",
+            timeout_s=5,
+            open_output=self.open_output,
+            on_failure=lambda: self.events.append("error"),
+        )
+        self.driver = SophonTurnDriver(
+            self, language="zh", last_said=self.replies.last_said, on_action=self.replies.on_action, check_timeout_s=1
+        )
+
+    def open_output(self):
+        self.output = _Output(self.events)
+        return self.output
+
+    async def classify(self, question, audio, *, timeout_s):
+        future = asyncio.get_running_loop().create_future()
+        self.checks.put_nowait(future)
+        return await future
+
+    async def think(self, user, history, *, identity, on_thought, timeout_s):
+        future = asyncio.get_running_loop().create_future()
+        self.thoughts.put_nowait((user, history, identity, on_thought, future))
+        await future
+
+    async def speak_clause(self, user, history, **kwargs):
+        future = asyncio.get_running_loop().create_future()
+        self.clauses.put_nowait((user, history, kwargs, future))
+        return await future
+
+    async def release(self):
+        check = await asyncio.wait_for(self.checks.get(), 1)
+        check.set_result((0.9, 0.0))
+        await self.driver._task
+
+
+@pytest_asyncio.fixture
+async def session():
+    session = _Session()
+    try:
+        yield session
+    finally:
+        await session.driver.clear()
+        await session.replies.close()
+
+
+async def test_speculation_waits_for_release_and_reuses_audio_until_output_drains(session):
+    s = session
+    s.driver.feed(_pcm(15, 3))
+    user, history, identity, update, thinker = await asyncio.wait_for(s.thoughts.get(), 1)
+    first, _, args, clause = await asyncio.wait_for(s.clauses.get(), 1)
+    assert first is user and not history and identity == "identity"
+    assert args["instructions"] == "instructions" and args["spoken"] == ""
+    np.testing.assert_array_equal(user.audio, _pcm(15, 3))
+    args["on_text"]("draft")
+    update("early", False)
+    clause.set_result(SpeakerClause("Hello!", False))
+    await asyncio.sleep(0)
+    assert not s.events and s.clauses.empty() and not s.replies.last_said()
+    update("latest", True)
+    s.driver.feed(_pcm(0, 7))
+    await s.release()
+    second, _, args, clause = await asyncio.wait_for(s.clauses.get(), 1)
+    assert second is user and args["spoken"] == "Hello!"
+    assert args["thought"] == "latest" and args["thought_finished"]
+    assert s.events == ["open", "Hello!"]
+    task = s.replies._current.task
+    clause.set_result(SpeakerClause(" Goodbye.", True))
+    await asyncio.wait_for(s.output.draining.wait(), 1)
+    assert not s.replies.last_said() and not task.done()
+    s.output.drained.set()
+    await asyncio.wait_for(task, 1)
+    assert thinker.cancelled()
+    assert s.events == ["open", "Hello!", " Goodbye.", "final", "done"]
+    assert s.replies.last_said() == "Hello! Goodbye."
+    s.driver.feed(_pcm(15, 3))
+    _, history, _, _ = await asyncio.wait_for(s.clauses.get(), 1)
+    assert len(history) == 1 and history[0].user is user and history[0].assistant == s.replies.last_said()
+
+
+async def test_resumed_speech_retracts_draft_and_late_callbacks_cannot_touch_replacement(session):
+    s = session
+    s.driver.feed(_pcm(15, 3))
+    *_, old_update, old_thinker = await asyncio.wait_for(s.thoughts.get(), 1)
+    _, _, old_args, old_clause = await asyncio.wait_for(s.clauses.get(), 1)
+    old_clause.set_result(SpeakerClause("Withdrawn!", True))
+    await asyncio.sleep(0)
+    s.driver.feed(_pcm(4, 10))
+    user, history, _, update, _ = await asyncio.wait_for(s.thoughts.get(), 1)
+    np.testing.assert_array_equal(user.audio, np.concatenate((_pcm(15, 3), _pcm(4, 3))))
+    assert old_thinker.cancelled() and not history and not s.events
+    _, _, _, clause = await asyncio.wait_for(s.clauses.get(), 1)
+    update("fresh", False)
+    old_update("stale", True)
+    old_args["on_text"]("late")
+    await s.release()
+    clause.set_result(SpeakerClause("New!", False))
+    _, _, args, _ = await asyncio.wait_for(s.clauses.get(), 1)
+    assert args["thought"] == "fresh" and not args["thought_finished"]
+    assert s.events == ["open", "New!"]
+
+
+async def test_fallback_without_speculation_uses_release_audio_and_close_joins_tasks(session):
+    s = session
+    pcm = _pcm(6, 100)
+    s.driver.feed(pcm)
+    *_, thinker = await asyncio.wait_for(s.thoughts.get(), 1)
+    user, _, _, clause = await asyncio.wait_for(s.clauses.get(), 1)
+    np.testing.assert_array_equal(user.audio, pcm)
+    check = await asyncio.wait_for(s.checks.get(), 1)
+    await s.driver.clear()
+    await s.replies.close()
+    assert check.cancelled() and thinker.cancelled() and clause.cancelled()
+    assert not s.replies._tasks and not s.events
+
+
+async def test_speculative_failure_is_private_and_release_starts_new_reply(session):
+    s = session
+    s.driver.feed(_pcm(15, 3))
+    *_, clause = await asyncio.wait_for(s.clauses.get(), 1)
+    task = s.replies._current.task
+    clause.set_exception(RuntimeError("private"))
+    await asyncio.wait_for(task, 1)
+    assert not s.events
+    s.driver.feed(_pcm(0, 7))
+    await s.release()
+    user, _, _, clause = await asyncio.wait_for(s.clauses.get(), 1)
+    np.testing.assert_array_equal(user.audio, _pcm(15, 10))
+    task = s.replies._current.task
+    clause.set_exception(RuntimeError("released"))
+    await asyncio.wait_for(task, 1)
+    assert s.events == ["error"] and not s.replies.last_said()
+
+
+async def test_first_empty_clause_waits_for_release_and_thought_progress(session):
+    s = session
+    s.driver.feed(_pcm(15, 3))
+    *_, update, _ = await asyncio.wait_for(s.thoughts.get(), 1)
+    *_, clause = await asyncio.wait_for(s.clauses.get(), 1)
+    clause.set_result(SpeakerClause("", True))
+    update("more", False)
+    await asyncio.sleep(0)
+    assert s.clauses.empty() and not s.events
+    s.driver.feed(_pcm(0, 7))
+    await s.release()
+    _, _, args, _ = await asyncio.wait_for(s.clauses.get(), 1)
+    assert args["thought"] == "more" and not s.events

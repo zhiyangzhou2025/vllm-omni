@@ -1,0 +1,205 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Session-local speculative replies. Only released clauses reach the output port."""
+
+from __future__ import annotations
+
+import asyncio
+from abc import ABC, abstractmethod
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+from vllm.logger import init_logger
+
+from .audio_input import SOPHON_INPUT_RATE, TurnInputEvent
+from .prompts import HISTORY_TURNS, SpokenTurn, UserTurn
+from .turn import TurnAction
+
+if TYPE_CHECKING:
+    import numpy as np
+
+    from .stage0 import SophonStage0
+
+logger = init_logger(__name__)
+
+
+class ReplyOutput(ABC):
+    """One released response. Never shared between successive replies."""
+
+    @abstractmethod
+    async def append(self, text: str) -> None:
+        """Accept one new clause, applying backpressure if needed."""
+
+    @abstractmethod
+    async def finish(self) -> None:
+        """Finalize text once and drain all trailing output."""
+
+    @abstractmethod
+    def abort(self, *, failed: bool) -> None:
+        """Invalidate delivery synchronously; the session owns downstream cleanup."""
+
+
+@dataclass(eq=False, slots=True)
+class _Reply:
+    user: UserTurn
+    history: tuple[SpokenTurn, ...]
+    task: asyncio.Task[None] = field(init=False)
+    released: asyncio.Event = field(default_factory=asyncio.Event)
+    release_audio: np.ndarray | None = None
+    output: ReplyOutput | None = None
+    thought: str = ""
+    thought_done: bool = False
+    updated: asyncio.Event = field(default_factory=asyncio.Event)
+    spoken: str = ""
+
+    def update(self, thought: str, done: bool) -> None:
+        self.thought = thought
+        self.thought_done = done
+        self.updated.set()
+
+
+class SophonReplies:
+    """Consume ordered TurnDriver actions without ever blocking PCM ingress."""
+
+    def __init__(
+        self,
+        stage: SophonStage0,
+        *,
+        identity: str,
+        instructions: str,
+        timeout_s: float,
+        open_output: Callable[[], ReplyOutput],
+        on_failure: Callable[[], None],
+    ) -> None:
+        self._stage = stage
+        self._identity = identity
+        self._instructions = instructions
+        self._timeout_s = timeout_s
+        self._open_output = open_output
+        self._on_failure = on_failure
+        self._history: deque[SpokenTurn] = deque(maxlen=HISTORY_TURNS)
+        self._current: _Reply | None = None
+        self._tasks: set[asyncio.Task[None]] = set()
+
+    def last_said(self) -> str:
+        return self._history[-1].assistant if self._history else ""
+
+    def on_action(self, event: TurnInputEvent) -> None:
+        if event.action == TurnAction.SPEECH_STARTED:
+            self.cancel()
+        elif event.action == TurnAction.CANCEL_SPECULATION:
+            if self._current is not None and not self._current.released.is_set():
+                self.cancel()
+        elif event.action == TurnAction.START_SPECULATION:
+            assert event.audio is not None
+            self._start(event.audio)
+        elif event.action in (TurnAction.RELEASE_MODEL, TurnAction.RELEASE_FALLBACK):
+            assert event.audio is not None
+            reply = self._current or self._start(event.audio)
+            reply.release_audio = event.audio
+            reply.released.set()
+
+    def _start(self, audio: np.ndarray) -> _Reply:
+        assert self._current is None
+        reply = _Reply(UserTurn(audio), tuple(self._history))
+        self._current = reply
+        reply.task = asyncio.create_task(self._run(reply), name="sophon-reply")
+        self._tasks.add(reply.task)
+        reply.task.add_done_callback(self._tasks.discard)
+        return reply
+
+    def cancel(self) -> None:
+        reply = self._current
+        if reply is None:
+            return
+        self._retire(reply)
+        reply.task.cancel()
+        if reply.output is not None:
+            reply.output.abort(failed=False)
+
+    def _retire(self, reply: _Reply) -> None:
+        self._current = None
+        if reply.released.is_set() and reply.spoken.strip():
+            self._history.append(SpokenTurn(reply.user, reply.spoken.strip()))
+
+    async def close(self) -> None:
+        self.cancel()
+        # Withdrawn replies may still be retiring private stage requests.
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._history.clear()
+
+    async def _think(self, reply: _Reply) -> None:
+        try:
+            await self._stage.think(
+                reply.user, reply.history, identity=self._identity, on_thought=reply.update, timeout_s=self._timeout_s
+            )
+        except Exception as exc:
+            # Like the gateway, let the Speaker use the last available thought.
+            logger.warning("Sophon Thinker failed: %s", type(exc).__name__)
+        finally:
+            reply.update(reply.thought, True)
+
+    async def _run(self, reply: _Reply) -> None:
+        thinker = asyncio.create_task(self._think(reply), name="sophon-thinker")
+        try:
+            await self._speak(reply)
+            if self._current is reply and reply.output is not None:
+                await reply.output.finish()
+        except asyncio.CancelledError:
+            if self._current is reply and reply.output is not None:
+                reply.output.abort(failed=False)
+            raise
+        except Exception as exc:
+            logger.warning("Sophon reply failed: %s", type(exc).__name__)
+            if self._current is reply and reply.released.is_set():
+                if reply.output is None:
+                    self._on_failure()
+                else:
+                    reply.output.abort(failed=True)
+        finally:
+            if self._current is reply:
+                self._retire(reply)
+            thinker.cancel()
+            await asyncio.gather(thinker, return_exceptions=True)
+
+    async def _speak(self, reply: _Reply) -> None:
+        for index in range(80):
+            reply.updated.clear()
+            clause = await self._stage.speak_clause(
+                reply.user,
+                reply.history,
+                instructions=self._instructions,
+                thought=reply.thought,
+                thought_finished=reply.thought_done,
+                spoken=reply.spoken,
+                on_text=lambda draft: None,
+                timeout_s=self._timeout_s,
+            )
+            if self._current is not reply:
+                return
+            await reply.released.wait()
+            if not clause.text.strip():
+                if reply.output is not None:
+                    return
+                if index >= 3:
+                    raise RuntimeError("Sophon Speaker produced no reply")
+                if not reply.thought_done:
+                    try:
+                        async with asyncio.timeout(1.5):
+                            await reply.updated.wait()
+                    except asyncio.TimeoutError:
+                        pass
+                continue
+            if reply.output is None:
+                # Long questions get a further chance to resume without a public response.
+                if reply.user.audio is not None and reply.user.audio.size >= 6 * SOPHON_INPUT_RATE:
+                    await asyncio.sleep(0.5)
+                reply.output = self._open_output()
+            await reply.output.append(clause.text)
+            if self._current is not reply:
+                return
+            reply.spoken += clause.text
+            if clause.eos or len(reply.spoken) > 2500:
+                return

@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 _AUDIO_TOKEN = "<|audio|>"
 _AUDIO_RATE = 16000
-_HISTORY_TURNS = 4
+HISTORY_TURNS = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,7 +94,7 @@ class SophonPromptBuilder:
                 raise ValueError("Sophon user turn has neither audio nor text")
             messages.append({"role": "user", "content": "\n".join(parts)})
 
-        for turn in history[-_HISTORY_TURNS:]:
+        for turn in history[-HISTORY_TURNS:]:
             append_user(turn.user)
             messages.append({"role": "assistant", "content": turn.assistant})
         append_user(user)
