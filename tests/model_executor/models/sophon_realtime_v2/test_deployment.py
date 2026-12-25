@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.config.omni_config import VllmOmniConfig
@@ -26,6 +27,16 @@ def _deploy():
     plugin.configure_resolved_stages(resolved.stage_configs, local_full_pipeline=True)
     plugin.configure_async_chunk(enabled=resolved.stage_configs[1].connector_config.async_chunk)
     return plugin, resolved
+
+
+def test_sophon_requests_only_new_audio_from_code2wav():
+    plugin, _ = _deploy()
+    defaults = (SamplingParams(), SamplingParams(), SamplingParams(max_tokens=65536))
+    configured = plugin.configure_sampling_params(runtime_config={}, defaults=defaults)
+    assert configured[:2] == defaults[:2]
+    assert configured[2].output_kind == RequestOutputKind.DELTA
+    assert configured[2].max_tokens == 65536
+    assert defaults[2].output_kind == RequestOutputKind.CUMULATIVE
 
 
 def test_sophon_deploy_uses_only_the_speech_connector(tmp_path):

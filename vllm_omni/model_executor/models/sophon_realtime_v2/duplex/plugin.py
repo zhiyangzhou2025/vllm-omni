@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NoReturn
 
 from transformers import AutoTokenizer
+from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexSessionConfig
 from vllm_omni.engine.duplex.plugin import (
@@ -126,7 +127,12 @@ class SophonDuplexPlugin(DuplexModelPlugin):
     def configure_sampling_params(
         self, *, runtime_config: dict[str, object], defaults: tuple[object, ...]
     ) -> tuple[object, ...]:
-        return defaults
+        if len(defaults) != 3 or not isinstance(defaults[2], SamplingParams):
+            return defaults
+        # Code2Wav returns new samples per window. Drain them once for the WS writer.
+        codec = defaults[2].clone()
+        codec.output_kind = RequestOutputKind.DELTA
+        return (*defaults[:2], codec)
 
     def plan_append(self, **kwargs: object) -> NoReturn:
         raise RuntimeError("Sophon PCM is handled by the session controller")
