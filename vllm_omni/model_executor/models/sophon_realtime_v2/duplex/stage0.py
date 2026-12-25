@@ -4,9 +4,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from itertools import islice
 from typing import TYPE_CHECKING
 
+import regex
 from vllm import SamplingParams
 from vllm.sampling_params import RequestOutputKind
 
@@ -14,12 +17,52 @@ from .turn import TURN_TOP_LOGPROBS
 
 if TYPE_CHECKING:
     import numpy as np
-    from vllm.outputs import RequestOutput
+    from vllm.outputs import CompletionOutput, RequestOutput
 
     from vllm_omni.engine.duplex.session.private_stages import SessionPrivateStages
 
-    from .prompts import SophonPromptBuilder
+    from .prompts import SophonPromptBuilder, SpokenTurn, UserTurn
     from .turn import TurnQuestion
+
+_THOUGHT_OPEN = "<think>"
+_THOUGHT_END = "</think>"
+_BUDGET_SUFFIX = "\n\nI have used up my reasoning budget, so I commit to the most likely answer now. The answer is:"
+_CLAUSE_END = regex.compile(r"[，。！？；!?;\n]|[,.](?=\s)")
+_HAN = regex.compile(r"[一-鿿]")
+
+
+def _completion(output: RequestOutput) -> CompletionOutput:
+    if len(output.outputs) != 1:
+        raise RuntimeError("Sophon Stage 0 needs exactly one completion")
+    return output.outputs[0]
+
+
+def _thought_text(text: str, *, closed: bool) -> str:
+    if not closed:
+        # Do not pass a marker fragment to the next Speaker prompt.
+        for marker in (_THOUGHT_END, _THOUGHT_OPEN):
+            for length in range(len(marker) - 1, 0, -1):
+                if text.endswith(marker[:length]):
+                    text = text[:-length]
+                    break
+    return text.replace(_THOUGHT_OPEN, "").strip()
+
+
+def _clause_end(text: str) -> int | None:
+    stripped = text.lstrip()
+    if len(stripped.rstrip()) < 2:
+        return None
+    for match in _CLAUSE_END.finditer(text, len(text) - len(stripped) + 1):
+        prefix = text[: match.end()]
+        if len(prefix.split()) >= 6 or (len(prefix.strip()) >= 12 and _HAN.search(prefix)):
+            return match.end()
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class SpeakerClause:
+    text: str
+    eos: bool
 
 
 class SophonStage0:
@@ -67,3 +110,101 @@ class SophonStage0:
         if probabilities is None:
             raise RuntimeError("Sophon turn check completed without a result")
         return probabilities
+
+    async def think(
+        self,
+        user: UserTurn,
+        history: Sequence[SpokenTurn],
+        *,
+        identity: str,
+        on_thought: Callable[[str, bool], None],
+        timeout_s: float,
+    ) -> None:
+        """Publish private thought snapshots, never post-reasoning answer text."""
+        raw = ""
+        thought = ""
+        closed = False
+
+        def collect(output: RequestOutput) -> bool:
+            nonlocal raw, thought, closed
+            raw += _completion(output).text
+            prefix, marker, _ = raw.partition(_THOUGHT_END)
+            closed = bool(marker)
+            latest = _thought_text(prefix, closed=closed)
+            if latest != thought or closed:
+                thought = latest
+                on_thought(thought, closed)
+            return closed
+
+        await self._stages.start(
+            stage_id=0,
+            prompt=self._prompts.thinker(user, history, identity=identity),
+            sampling_params=SamplingParams(temperature=0, max_tokens=1600, output_kind=RequestOutputKind.DELTA),
+            timeout_s=timeout_s,
+            on_output=collect,
+        )
+        if closed:
+            return
+        conclusion = ""
+
+        def collect_conclusion(output: RequestOutput) -> bool:
+            nonlocal conclusion
+            conclusion = _completion(output).text.strip()
+            return False
+
+        prefix = thought + _BUDGET_SUFFIX
+        await self._stages.start(
+            stage_id=0,
+            prompt=self._prompts.thinker(user, history, identity=identity, reasoning_prefix=prefix),
+            sampling_params=SamplingParams(
+                temperature=0, max_tokens=24, stop=["\n", _THOUGHT_END], output_kind=RequestOutputKind.FINAL_ONLY
+            ),
+            timeout_s=timeout_s,
+            on_output=collect_conclusion,
+        )
+        on_thought(prefix + " " + (conclusion or "unknown"), True)
+
+    async def speak_clause(
+        self,
+        user: UserTurn,
+        history: Sequence[SpokenTurn],
+        *,
+        instructions: str,
+        thought: str,
+        thought_finished: bool,
+        spoken: str,
+        on_text: Callable[[str], None],
+        timeout_s: float,
+    ) -> SpeakerClause:
+        """Stream private clause snapshots; only the controller can release them."""
+        raw = ""
+        current = ""
+        eos = False
+
+        def collect(output: RequestOutput) -> bool:
+            nonlocal raw, current, eos
+            completion = _completion(output)
+            raw += completion.text
+            end = _clause_end(raw)
+            candidate = raw[:end]
+            eos = completion.finish_reason == "stop" and (end is None or end == len(raw))
+            if candidate != current:
+                current = candidate
+                on_text(current)
+            return end is not None
+
+        await self._stages.start(
+            stage_id=0,
+            prompt=self._prompts.speaker(
+                user,
+                history,
+                instructions=instructions,
+                thought=thought,
+                thought_finished=thought_finished,
+                spoken=spoken,
+            ),
+            sampling_params=SamplingParams(temperature=0, max_tokens=60, output_kind=RequestOutputKind.DELTA),
+            timeout_s=timeout_s,
+            on_output=collect,
+        )
+        return SpeakerClause(current, eos)
