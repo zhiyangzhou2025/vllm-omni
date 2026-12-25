@@ -9,18 +9,19 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from vllm.logger import init_logger
 
 from .audio_input import SOPHON_INPUT_RATE, TurnInputEvent
+from .clause_policy import END_SECONDS, FILLERS, HOLD_SECONDS, QUIET_SECONDS, estimated_seconds, guarded
 from .prompts import HISTORY_TURNS, SpokenTurn, UserTurn
+from .stage0 import SophonStage0, SpeakerClause
 from .turn import TurnAction
 
 if TYPE_CHECKING:
     import numpy as np
 
-    from .stage0 import SophonStage0
 
 logger = init_logger(__name__)
 
@@ -32,6 +33,11 @@ class ReplyOutput(ABC):
     @abstractmethod
     def sent_seconds(self) -> float:
         """Duration delivered to the client, not generated or queued audio."""
+
+    @property
+    @abstractmethod
+    def remaining_seconds(self) -> float:
+        """Estimated remaining playback from delivered audio."""
 
     @abstractmethod
     async def append(self, text: str) -> None:
@@ -58,6 +64,26 @@ class _Reply:
     thought_done: bool = False
     updated: asyncio.Event = field(default_factory=asyncio.Event)
     spoken: str = ""
+    first_clause_at: float = 0.0
+
+    async def wait_for_thought(self, seconds: float) -> None:
+        try:
+            async with asyncio.timeout(seconds):
+                while not self.thought_done:
+                    self.updated.clear()
+                    await self.updated.wait()
+        except TimeoutError:
+            pass
+
+    async def wait_while_playing(self) -> None:
+        if self.output is None:
+            return
+        estimated_end = self.first_clause_at + estimated_seconds(self.spoken)
+        while not self.thought_done:
+            remaining = max(self.output.remaining_seconds, estimated_end - asyncio.get_running_loop().time())
+            if remaining <= QUIET_SECONDS:
+                break
+            await self.wait_for_thought(min(0.03, remaining - QUIET_SECONDS))
 
     def update(self, thought: str, done: bool) -> None:
         self.thought = thought
@@ -77,7 +103,9 @@ class SophonReplies:
         timeout_s: float,
         open_output: Callable[[], ReplyOutput],
         on_failure: Callable[[], None],
+        language: Literal["en", "zh"] = "en",
     ) -> None:
+        self._fillers = FILLERS[language]
         self._stage = stage
         self._identity = identity
         self._instructions = instructions
@@ -177,42 +205,88 @@ class SophonReplies:
             thinker.cancel()
             await asyncio.gather(thinker, return_exceptions=True)
 
+    async def _write(self, reply: _Reply, prefix: str = "") -> SpeakerClause:
+        reply.updated.clear()
+        clause = await self._stage.speak_clause(
+            reply.user,
+            reply.history,
+            instructions=self._instructions,
+            thought=reply.thought,
+            thought_finished=reply.thought_done,
+            spoken=reply.spoken + prefix,
+            on_text=lambda draft: None,
+            timeout_s=self._timeout_s,
+            filler=bool(prefix),
+        )
+        if self._current is not reply:
+            raise asyncio.CancelledError
+        return SpeakerClause(prefix + clause.text, False) if prefix else clause
+
+    async def _publish(self, reply: _Reply, text: str) -> None:
+        await reply.released.wait()
+        if reply.output is None:
+            # Long questions get a further chance to resume without a public response.
+            if reply.user.audio is not None and reply.user.audio.size >= 6 * SOPHON_INPUT_RATE:
+                await asyncio.sleep(0.5)
+            reply.output = self._open_output()
+            reply.first_clause_at = asyncio.get_running_loop().time()
+        await reply.output.append(text)
+        if self._current is not reply:
+            raise asyncio.CancelledError
+        reply.spoken += text
+
     async def _speak(self, reply: _Reply) -> None:
-        for index in range(80):
-            reply.updated.clear()
-            clause = await self._stage.speak_clause(
-                reply.user,
-                reply.history,
-                instructions=self._instructions,
-                thought=reply.thought,
-                thought_finished=reply.thought_done,
-                spoken=reply.spoken,
-                on_text=lambda draft: None,
-                timeout_s=self._timeout_s,
-            )
-            if self._current is not reply:
-                return
-            await reply.released.wait()
+        empty = fills = endings = 0
+        held = False
+        prefix = ""
+        for _ in range(80):
+            clause = await self._write(reply, prefix)
+            prefix = ""
             if not clause.text.strip():
-                if reply.output is not None:
+                if reply.output is None:
+                    await reply.released.wait()
+                    if empty >= 3:
+                        raise RuntimeError("Sophon Speaker produced no reply")
+                    empty += 1
+                    if not reply.thought_done:
+                        try:
+                            async with asyncio.timeout(1.5):
+                                await reply.updated.wait()
+                        except TimeoutError:
+                            pass
+                    continue
+                if reply.thought_done or endings >= 2:
                     return
-                if index >= 3:
-                    raise RuntimeError("Sophon Speaker produced no reply")
-                if not reply.thought_done:
-                    try:
-                        async with asyncio.timeout(1.5):
-                            await reply.updated.wait()
-                    except asyncio.TimeoutError:
-                        pass
+                endings = 2
+                await reply.wait_for_thought(END_SECONDS)
                 continue
-            if reply.output is None:
-                # Long questions get a further chance to resume without a public response.
-                if reply.user.audio is not None and reply.user.audio.size >= 6 * SOPHON_INPUT_RATE:
-                    await asyncio.sleep(0.5)
-                reply.output = self._open_output()
-            await reply.output.append(clause.text)
-            if self._current is not reply:
-                return
-            reply.spoken += clause.text
+
+            # Discard unsupported conclusions. A replacement is always written
+            # from the last published prefix, never from the rejected draft.
+            if not held and not reply.thought_done and guarded(clause.text):
+                await reply.wait_while_playing()
+                if reply.thought_done:
+                    continue
+                if fills == len(self._fillers):
+                    held = True
+                    await reply.wait_for_thought(HOLD_SECONDS)
+                    continue
+                clause = await self._write(reply, self._fillers[fills])
+                fills += 1
+                if guarded(clause.text):
+                    continue
+
+            await self._publish(reply, clause.text)
+            if clause.eos and not reply.thought_done and endings < 2 and len(reply.spoken) < 2500:
+                await reply.wait_while_playing()
+                if reply.thought_done:
+                    endings = 2
+                elif endings == 0:
+                    endings = 1
+                    prefix = self._fillers[0]
+                else:
+                    endings = 2
+                    await reply.wait_for_thought(END_SECONDS)
+                continue
             if clause.eos or len(reply.spoken) > 2500:
                 return

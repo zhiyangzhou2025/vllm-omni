@@ -124,6 +124,27 @@ class _Streams:
         return asyncio.create_task(run())
 
 
+async def test_filler_uses_short_budget_and_first_punctuation():
+    tokenizer = _Tokenizer()
+    stages = _Streams(tokenizer, [_output(text=" check! Extra")])
+    stage = SophonStage0(stages, SophonPromptBuilder(tokenizer, "cowork template"))
+    clause = await stage.speak_clause(
+        UserTurn(text="Question"),
+        (),
+        instructions="",
+        thought="",
+        thought_finished=False,
+        spoken=" Let me",
+        on_text=lambda draft: None,
+        timeout_s=2,
+        filler=True,
+    )
+    assert clause == SpeakerClause(" check!", False)
+    [(messages, _, request)] = stages.requests
+    assert messages[-1]["content"] == " Let me"
+    assert request["sampling_params"].max_tokens == 30
+
+
 async def test_thinker_keeps_answer_and_split_markers_out_of_thought():
     tokenizer = _Tokenizer()
     stages = _Streams(

@@ -48,13 +48,13 @@ def _thought_text(text: str, *, closed: bool) -> str:
     return text.replace(_THOUGHT_OPEN, "").strip()
 
 
-def _clause_end(text: str) -> int | None:
+def _clause_end(text: str, *, filler: bool = False) -> int | None:
     stripped = text.lstrip()
     if len(stripped.rstrip()) < 2:
         return None
     for match in _CLAUSE_END.finditer(text, len(text) - len(stripped) + 1):
         prefix = text[: match.end()]
-        if len(prefix.split()) >= 6 or (len(prefix.strip()) >= 12 and _HAN.search(prefix)):
+        if filler or len(prefix.split()) >= 6 or (len(prefix.strip()) >= 12 and _HAN.search(prefix)):
             return match.end()
     return None
 
@@ -175,6 +175,7 @@ class SophonStage0:
         spoken: str,
         on_text: Callable[[str], None],
         timeout_s: float,
+        filler: bool = False,
     ) -> SpeakerClause:
         """Stream private clause snapshots; only the controller can release them."""
         raw = ""
@@ -185,7 +186,7 @@ class SophonStage0:
             nonlocal raw, current, eos
             completion = _completion(output)
             raw += completion.text
-            end = _clause_end(raw)
+            end = _clause_end(raw, filler=filler)
             candidate = raw[:end]
             eos = completion.finish_reason == "stop" and (end is None or end == len(raw))
             if candidate != current:
@@ -203,7 +204,9 @@ class SophonStage0:
                 thought_finished=thought_finished,
                 spoken=spoken,
             ),
-            sampling_params=SamplingParams(temperature=0, max_tokens=60, output_kind=RequestOutputKind.DELTA),
+            sampling_params=SamplingParams(
+                temperature=0, max_tokens=30 if filler else 60, output_kind=RequestOutputKind.DELTA
+            ),
             timeout_s=timeout_s,
             on_output=collect,
         )

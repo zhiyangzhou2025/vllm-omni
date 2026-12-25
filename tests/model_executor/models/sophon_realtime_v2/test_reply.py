@@ -20,6 +20,7 @@ def _pcm(voiced, silent=0):
 
 class _Output(ReplyOutput):
     sent_seconds = 0.0
+    remaining_seconds = 0.0
 
     def __init__(self, events):
         self.events = events
@@ -191,6 +192,8 @@ async def test_barge_in_during_drain_uses_delivered_duration_and_full_release_au
     *_, clause = await asyncio.wait_for(s.clauses.get(), 1)
     await s.release()
     old = s.replies._current.task
+    *_, update, _ = await asyncio.wait_for(s.thoughts.get(), 1)
+    update("complete", True)
     clause.set_result(SpeakerClause("Previous.", True))
     await asyncio.wait_for(s.opened.wait(), 1)
     await asyncio.wait_for(s.output.draining.wait(), 1)
@@ -217,6 +220,87 @@ async def test_barge_in_before_first_output_reuses_speech_count_and_preroll(sess
     user, history, _, _ = await asyncio.wait_for(s.clauses.get(), 1)
     assert old_clause.cancelled() and not history and not s.events
     np.testing.assert_array_equal(user.audio, np.concatenate((initial, new)))
+
+
+@pytest.mark.parametrize(
+    "draft", ["答案是这个。", "有两个。", "Yes, definitely.", "It is logically invalid.", "It costs 42."]
+)
+async def test_guard_discards_premature_conclusion_and_rewrites_from_published_prefix(session, draft):
+    s = session
+    s.driver.feed(_pcm(15, 3))
+    *_, update, _ = await asyncio.wait_for(s.thoughts.get(), 1)
+    *_, clause = await asyncio.wait_for(s.clauses.get(), 1)
+    clause.set_result(SpeakerClause(draft, True))
+    _, _, args, filler = await asyncio.wait_for(s.clauses.get(), 1)
+    assert args["filler"] and args["spoken"] == " Let me"
+    filler.set_result(SpeakerClause(" check!", True))
+    update("verified", True)
+    assert not s.events
+    s.driver.feed(_pcm(0, 7))
+    await s.release()
+    _, _, args, _ = await asyncio.wait_for(s.clauses.get(), 1)
+    assert args["spoken"] == " Let me check!" and args["thought"] == "verified"
+    assert not args["filler"] and s.events == ["open", " Let me check!"]
+
+
+async def test_guard_rejects_unsafe_fillers_and_waits_for_complete_thought(session):
+    s = session
+    s.driver.feed(_pcm(15, 10))
+    *_, update, _ = await asyncio.wait_for(s.thoughts.get(), 1)
+    await s.release()
+    for expected in ("", " Let me", "", " Hold on, let me", ""):
+        _, _, args, clause = await asyncio.wait_for(s.clauses.get(), 1)
+        assert args["spoken"] == expected
+        clause.set_result(SpeakerClause(" 42.", True))
+    await asyncio.sleep(0)
+    update("partial", False)
+    await asyncio.sleep(0)
+    assert not s.events and s.clauses.empty()
+    update("done", True)
+    _, _, args, clause = await asyncio.wait_for(s.clauses.get(), 1)
+    assert args["thought_finished"] and args["spoken"] == ""
+    clause.set_result(SpeakerClause(" 43.", True))
+    await asyncio.wait_for(s.opened.wait(), 1)
+    assert s.events == ["open", " 43.", "final"]
+
+
+async def test_eos_during_playback_rechecks_with_finished_thought_and_no_filler(session):
+    s = session
+    s.driver.feed(_pcm(15, 10))
+    *_, update, _ = await asyncio.wait_for(s.thoughts.get(), 1)
+    await s.release()
+    *_, clause = await asyncio.wait_for(s.clauses.get(), 1)
+    clause.set_result(SpeakerClause("This is still being played.", True))
+    await asyncio.wait_for(s.opened.wait(), 1)
+    assert not s.clauses.qsize() and not s.output.draining.is_set()
+    update("final answer", True)
+    _, _, args, last = await asyncio.wait_for(s.clauses.get(), 1)
+    assert not args["filler"] and args["thought"] == "final answer"
+    last.set_result(SpeakerClause(" Conclusion.", True))
+    await asyncio.wait_for(s.output.draining.wait(), 1)
+    assert s.events == ["open", "This is still being played.", " Conclusion.", "final"]
+
+
+async def test_short_eos_fills_once_then_empty_clause_waits_for_last_sentence(session):
+    s = session
+    s.driver.feed(_pcm(15, 10))
+    *_, update, _ = await asyncio.wait_for(s.thoughts.get(), 1)
+    await s.release()
+    *_, clause = await asyncio.wait_for(s.clauses.get(), 1)
+    clause.set_result(SpeakerClause("Hi.", True))
+    _, _, args, filler = await asyncio.wait_for(s.clauses.get(), 1)
+    assert args["filler"] and args["spoken"] == "Hi. Let me"
+    filler.set_result(SpeakerClause(" see.", True))
+    *_, clause = await asyncio.wait_for(s.clauses.get(), 1)
+    clause.set_result(SpeakerClause("", True))
+    await asyncio.sleep(0)
+    assert s.events == ["open", "Hi.", " Let me see."]
+    update("verified", True)
+    _, _, args, clause = await asyncio.wait_for(s.clauses.get(), 1)
+    assert args["thought_finished"] and args["spoken"] == "Hi. Let me see."
+    clause.set_result(SpeakerClause(" The answer is 42.", True))
+    await asyncio.wait_for(s.output.draining.wait(), 1)
+    assert s.events[-2:] == [" The answer is 42.", "final"]
 
 
 async def test_first_empty_clause_waits_for_release_and_thought_progress(session):
