@@ -136,6 +136,7 @@ from vllm_omni.engine.duplex.session.lease import DuplexLeaseActivity
 from vllm_omni.engine.duplex.session.memory_runtime import SessionMemoryRuntime
 from vllm_omni.engine.duplex.session.model_channel import ModelChannel
 from vllm_omni.engine.duplex.session.private_stages import SessionPrivateStages
+from vllm_omni.engine.duplex.session.text_stream import SessionTextStreams
 from vllm_omni.engine.duplex.session.tool_calls import (
     LoopTimerScheduler,
     ToolCallAbandonment,
@@ -398,6 +399,10 @@ class DuplexSessionRunner:
     # ------------------------------------------------------------------ #
     # Public interface                                                   #
     # ------------------------------------------------------------------ #
+
+    @cached_property
+    def text_streams(self) -> SessionTextStreams:
+        return SessionTextStreams(self.ctx, self._background_tasks)
 
     @cached_property
     def private_stages(self) -> SessionPrivateStages:

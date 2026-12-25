@@ -76,6 +76,7 @@ class DuplexStageRequestContext:
     session_config: Mapping[str, object] = field(default_factory=dict)
     runtime_config: Mapping[str, object] = field(default_factory=dict)
     private_output: bool = False
+    text_stream_output: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "sampling_params", tuple(self.sampling_params))

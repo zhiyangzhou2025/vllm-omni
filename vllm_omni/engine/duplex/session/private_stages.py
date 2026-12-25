@@ -11,23 +11,19 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from vllm.logger import init_logger
-
 from vllm_omni.engine.duplex.config import DuplexSessionState
 from vllm_omni.engine.duplex.contracts import (
     DuplexStageRequestContext,
     DuplexStageSubmission,
     duplex_resource_request_id,
 )
+from vllm_omni.engine.duplex.session.stage_cleanup import retire_stage_request
 
 if TYPE_CHECKING:
     from vllm.outputs import RequestOutput
 
     from vllm_omni.engine.duplex.contracts import DuplexFence
     from vllm_omni.engine.duplex.session.context import DuplexSessionContext
-
-logger = init_logger(__name__)
-_CLEANUP_TIMEOUT_S = 5.0
 
 
 @dataclass
@@ -159,29 +155,4 @@ class SessionPrivateStages:
         finally:
             self._requests.pop(request_id)
             if key in session.request_resources:
-                await self._retire(key, abort=not request.finished)
-
-    async def _retire(self, key: tuple[int, str], *, abort: bool) -> None:
-        ctx = self._ctx
-        _, request_id = key
-        cleanup = asyncio.create_task(
-            asyncio.wait_for(ctx.stage_port.cleanup([request_id], abort=abort), timeout=_CLEANUP_TIMEOUT_S)
-        )
-        cancelled = False
-        try:
-            while not cleanup.done():
-                try:
-                    await asyncio.shield(cleanup)
-                except asyncio.CancelledError:
-                    cancelled = True
-            cleanup.result()
-        except Exception as exc:
-            # Retain ownership for session teardown to retry.
-            logger.warning("Duplex private stage cleanup failed: %s", type(exc).__name__)
-            raise
-        else:
-            ctx.session.request_resources.pop(key, None)
-            ctx.manager.unregister_request(request_id)
-        finally:
-            if cancelled:
-                raise asyncio.CancelledError
+                await retire_stage_request(ctx, request_id, abort=not request.finished)

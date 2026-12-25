@@ -85,6 +85,7 @@ class DuplexOrchestratorRequestState(OrchestratorRequestState):
     stage_fences: dict[int, DuplexFence] = field(default_factory=dict)
     config_generation: int = -1
     private_output: bool = False
+    text_stream_output: bool = False
     # Session stats (RFC #8325): per stage, the chunks with spans since its last
     # session output, and the chunk of its latest producing step.
     pending_perf_chunks: dict[int, set[tuple[int, int]]] = field(default_factory=dict)
@@ -477,6 +478,15 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         empty fallback on the client queue and do not cleanup here: the mailbox
         still has to project ``response.done``.
         """
+        if isinstance(req_state, DuplexOrchestratorRequestState) and req_state.text_stream_output:
+            # Talker 也可能只有原始 EOS；让同一接收端去重，保留已收到的有效尾包。
+            terminal = _build_terminal_empty_output(
+                request_id,
+                final_output_type="audio" if stage_id == req_state.final_stage_id else None,
+                audio_sample_rate=pool._infer_audio_sample_rate() if stage_id == req_state.final_stage_id else 24000,
+            )
+            await self._route_output(stage_id, replica_id, terminal, req_state, None)
+            return
         if req_state.routed_final_finished:
             return
         if not pool.final_output:
@@ -519,11 +529,14 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
     ) -> bool:
         if not req_state.session_owned:
             return False
-        if isinstance(req_state, DuplexOrchestratorRequestState) and req_state.private_output:
+        if isinstance(req_state, DuplexOrchestratorRequestState) and (
+            req_state.private_output or req_state.text_stream_output
+        ):
             runner = self.session_manager.runner_for_request_id(req_id)
             if runner is not None and req_state.fence is not None:
-                runner.private_stages.on_error(req_id, next_stage_id, req_state.fence, exc)
-            # The private request task owns cleanup, including early cancellation.
+                owner = runner.private_stages if req_state.private_output else runner.text_streams
+                owner.on_error(req_id, next_stage_id, req_state.fence, exc)
+            # 请求的后台任务负责清理，包括提前取消。
             return True
         # Resumable resident Stage0: stage failure closes the session.
         # Ephemeral turn-commit: free this turn's stages without tearing down WS.
@@ -717,6 +730,15 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         )
 
     def ensure_request(self, context: DuplexStageRequestContext) -> None:
+        if context.text_stream_output and (
+            context.private_output
+            or context.final_stage_id != context.stage_id + 1
+            or not self.async_chunk
+            or not self._stage_receives_async_chunks(context.final_stage_id)
+            or not self.plugin.prewarms_downstream_stages(context.request_id)
+            or context.final_stage_id in self.plugin.resumable_downstream_stage_ids(stage_count=self.stage_count)
+        ):
+            raise ValueError("Text streams require an ephemeral async-chunk decoder")
         if context.private_output and context.stage_id != context.final_stage_id:
             raise ValueError("Private generation must stay on a single stage")
         if self.replica_placement is not None:
@@ -738,6 +760,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 fence=context.fence,
                 config_generation=context.config_generation,
                 private_output=context.private_output,
+                text_stream_output=context.text_stream_output,
                 # Resumable stage resources survive turns, so their parent is the session.
                 trace=RequestTrace(self.tracer, context.request_id, session_trace.headers())
                 if self.tracer is not None and session_trace is not None
@@ -1072,10 +1095,13 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         req_state: OrchestratorRequestState,
         stage_metrics: Any,
     ) -> None:
-        if isinstance(req_state, DuplexOrchestratorRequestState) and req_state.private_output:
+        if isinstance(req_state, DuplexOrchestratorRequestState) and (
+            req_state.private_output or req_state.text_stream_output
+        ):
             runner = self.session_manager.runner_for_request_id(req_state.request_id)
             if runner is not None and req_state.fence is not None and output.request_id == req_state.request_id:
-                runner.private_stages.on_output(req_state.request_id, stage_id, req_state.fence, output)
+                owner = runner.private_stages if req_state.private_output else runner.text_streams
+                owner.on_output(req_state.request_id, stage_id, req_state.fence, output)
             return
         plan = self.plugin.plan_partial_stage_output(self, stage_id, replica_id, output, req_state)
         deferred: PartialStageForward | None = None
