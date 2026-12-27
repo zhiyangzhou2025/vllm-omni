@@ -392,18 +392,34 @@ class MTPState:
         input_batch: InputBatch,
         text_steps: torch.Tensor,
     ) -> None:
-        """Compose backbone decode inputs from cached frame and current text embeddings."""
-        req_indices = [int(input_batch.idx_mapping_np[i]) for i, _start in decode_mtp_rows]
-        for req_idx in req_indices:
+        """Compose backbone decode inputs from cached frame and current text embeddings.
+
+        A newly scheduled request on a recycled slot may arrive here before its first
+        ``post_sample`` has run, so ``ready[req_idx]`` still holds the previous
+        occupant's req_id or is absent.  That is not an error: the frame is being
+        produced this very step and will be written by ``post_sample`` before the next
+        decode step uses it.  Skip those rows instead of crashing; they produce correct
+        output via the normal MTP path in ``post_sample``.
+        """
+        ready = self.ready
+        filtered_rows: list[tuple[int, int]] = []
+        filtered_indices: list[int] = []
+        filtered_step_mask: list[int] = []
+        for k, (i, start) in enumerate(decode_mtp_rows):
+            req_idx = int(input_batch.idx_mapping_np[i])
             req_id = self.owner.intermediate_buffer.buffers[req_idx].get("req_id")
-            if self.ready.get(req_idx) != req_id:
-                # Running the deferred MTP here would re-emit or drop a frame.
-                raise RuntimeError(f"Eager Talker-MTP frame missing for request {req_id!r}")
+            if ready.get(req_idx) == req_id:
+                filtered_rows.append((i, start))
+                filtered_indices.append(req_idx)
+                filtered_step_mask.append(k)
+        if not filtered_rows:
+            return
         assert self.embeds is not None
         device = embeds.device
-        text_step = text_steps.reshape(len(decode_mtp_rows), -1)
-        rows = self._stage_eager(req_indices, device)
-        offsets = self._decode_mtp_offsets(decode_mtp_rows, input_batch, device)
+        text_steps_all = text_steps.reshape(len(decode_mtp_rows), -1)
+        text_step = text_steps_all[filtered_step_mask]
+        rows = self._stage_eager(filtered_indices, device)
+        offsets = self._decode_mtp_offsets(filtered_rows, input_batch, device)
         frame_embeds = self.embeds.index_select(0, rows)
         embeds.index_copy_(0, offsets, (frame_embeds + text_step.to(frame_embeds.dtype)).to(embeds.dtype))
 

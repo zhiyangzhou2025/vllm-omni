@@ -1365,14 +1365,32 @@ def test_eager_decode_input_is_previous_frame_plus_text_step():
     assert state.model.mtp_calls == []
 
 
-def test_eager_decode_without_a_frame_fails_loudly():
+def test_eager_decode_skips_rows_without_a_ready_frame():
+    # A cancelled request can keep one already-scheduled decode row, and a fresh
+    # request on a recycled slot reaches decode before its first post_sample.
+    # Both surface here as ready[slot] != req_id: the row must be skipped, not fatal.
+    state = _make_mtp_state()
+    _fill_buffers(state, "r0", "r1")
+    state._mtp_state.ready = {1: "r1"}
+    state._mtp_state.embeds[1] = 7.0
+    embeds = torch.zeros((2, _EAGER_DIM))
+    batches = [(0, 0), (1, 1)]
+    text_steps = torch.stack([torch.full((_EAGER_DIM,), 2.0), torch.ones(_EAGER_DIM)])
+    state._mtp_state.apply_frame_embeddings(batches, embeds, _EagerBatch([1, 1]), text_steps)
+    assert embeds.tolist()[0] == [0.0] * _EAGER_DIM
+    assert embeds.tolist()[1] == [8.0] * _EAGER_DIM
+    assert state.model.mtp_calls == []
+
+
+def test_eager_decode_skips_every_row_when_no_frame_is_ready():
     state = _make_mtp_state()
     _fill_buffers(state, "r0")
-    batches = [(0, 0)]
-    with pytest.raises(RuntimeError, match="frame missing"):
-        state._mtp_state.apply_frame_embeddings(
-            batches, torch.zeros((1, _EAGER_DIM)), _EagerBatch([1]), torch.zeros(1, _EAGER_DIM)
-        )
+    embeds = torch.zeros((1, _EAGER_DIM))
+    state._mtp_state.apply_frame_embeddings(
+        [(0, 0)], embeds, _EagerBatch([1]), torch.zeros(1, _EAGER_DIM)
+    )
+    assert embeds.tolist() == [[0.0] * _EAGER_DIM]
+    assert state.model.mtp_calls == []
 
 
 @pytest.mark.parametrize("has_stream_decoder", [True, False])
