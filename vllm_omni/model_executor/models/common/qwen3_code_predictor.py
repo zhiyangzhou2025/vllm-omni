@@ -1248,6 +1248,13 @@ class CodePredictorWrapper(nn.Module):
                 pos_ids = (
                     torch.arange(max_seq, device=device, dtype=torch.long).unsqueeze(0).expand(bsz, -1).contiguous()
                 )
+                # Store a clean (unmarked) tensor for serving-time reuse.
+                # mark_dynamic attaches a persistent tag to the tensor object;
+                # a tagged tensor handed to _compiled_model_fwd at serving time
+                # triggers Dynamo guard regeneration and raises
+                # ConstraintViolationError when the specialised shape conflicts
+                # with the dynamic constraint.  Use a fresh clone for warmup
+                # so the cached tensor stays tag-free.
                 self._bucket_pos_ids[bsz] = pos_ids
                 hidden = proj_buf[:bsz, :max_seq, :]
                 # Reuses one compiled graph across all bsz>1 buckets instead
@@ -1255,10 +1262,15 @@ class CodePredictorWrapper(nn.Module):
                 # branch above; keep in sync with _PLAIN_BRANCH_MAX_COMPILES).
                 # NPU runs model.forward eager here, so skip.
                 if bsz > 1 and not current_omni_platform.is_npu():
-                    torch._dynamo.mark_dynamic(hidden, 0)
-                    torch._dynamo.mark_dynamic(pos_ids, 0)
-                for _ in range(3):
-                    self._compiled_model_fwd(hidden, pos_ids)
+                    warmup_hidden = hidden.clone()
+                    warmup_pos_ids = pos_ids.clone()
+                    torch._dynamo.mark_dynamic(warmup_hidden, 0)
+                    torch._dynamo.mark_dynamic(warmup_pos_ids, 0)
+                    for _ in range(3):
+                        self._compiled_model_fwd(warmup_hidden, warmup_pos_ids)
+                else:
+                    for _ in range(3):
+                        self._compiled_model_fwd(hidden, pos_ids)
             logger.info("code_predictor: warmup done for buckets %s", self._bucket_sizes)
 
         # Compiled attention warmup is asynchronous. Complete it before graph
