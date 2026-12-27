@@ -63,6 +63,20 @@ class SophonTTSFlashTalker(Qwen3TTSTalkerForConditionalGeneration):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self._prompt_builder = SophonPromptEmbedsBuilder(self._prompt_builder)
 
+    def capture_auxiliary_graphs(self) -> None:
+        """Pre-compile the code predictor's frame-local KV graphs before the stage serves.
+
+        The worker calls this after KV cache planning (via ``_maybe_activate_jit_monitor``),
+        so the compilation sees the final serving memory budget.  Without this hook the
+        first request triggers the same compilation inline, adding ~22 s to cold-start
+        latency (U14).
+
+        ``release_auxiliary_graphs`` is intentionally absent: the compiled graphs are not
+        CUDA-graph pools and cannot be released, so the worker's
+        ``_profile_auxiliary_graph_memory`` path is skipped (it requires both hooks).
+        """
+        self.code_predictor._setup_compile()
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         expected = {f"speaker_encoder.{name}" for name, _ in self.speaker_encoder.named_parameters()}
 
