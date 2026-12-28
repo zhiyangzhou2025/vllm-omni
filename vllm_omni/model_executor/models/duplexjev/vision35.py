@@ -219,9 +219,9 @@ class DuplexJevVision35MultiModalProcessor(Q3VL.Qwen3VLMultiModalProcessor):
     def _get_mm_fields_config(
         self,
         hf_inputs: Any,
-        hf_kwargs: dict[str, Any],
+        hf_processor_mm_kwargs: dict[str, Any],
     ) -> dict[str, MultiModalFieldConfig]:
-        d = dict(super()._get_mm_fields_config(hf_inputs, hf_kwargs))
+        d = dict(super()._get_mm_fields_config(hf_inputs, hf_processor_mm_kwargs))
         nch = hf_inputs.get("audio_num_chunks", torch.zeros(0, dtype=torch.long))
         d.update(
             audio_features=MultiModalFieldConfig.flat_from_sizes("audio", nch),
@@ -235,10 +235,15 @@ class DuplexJevVision35MultiModalProcessor(Q3VL.Qwen3VLMultiModalProcessor):
     def _get_prompt_updates(
         self,
         mm_items: Any,
-        hf_kwargs: dict[str, Any],
-        out_mm_kwargs: dict[str, Any],
+        hf_kwargs: dict[str, Any] | None = None,
+        out_mm_kwargs: dict[str, Any] | None = None,
+        *,
+        hf_processor_mm_kwargs: dict[str, Any] | None = None,
     ) -> list[Any]:
-        ups = list(super()._get_prompt_updates(mm_items, hf_kwargs, out_mm_kwargs))
+        # vLLM's BaseMultiModalProcessor dispatches this override by keyword
+        # ``hf_processor_mm_kwargs``; older call sites pass ``hf_kwargs``.
+        effective = hf_kwargs if hf_kwargs is not None else (hf_processor_mm_kwargs or {})
+        ups = list(super()._get_prompt_updates(mm_items, hf_processor_mm_kwargs=effective, out_mm_kwargs=out_mm_kwargs))
         aid = self.info.get_audio_token_id()  # type: ignore[attr-defined]
 
         def repl(i: int) -> PromptUpdateDetails:
@@ -352,20 +357,5 @@ class DuplexJevVision35ForConditionalGeneration(Q35.Qwen3_5ForConditionalGenerat
             raise ValueError(
                 f"DuplexJev audio weights missing from both shard stream and "
                 f"audio/model.safetensors: {final_missing[:5]}"
-            )
-        return loaded
-        for k, v in audio_sd.items():
-            if k not in params:
-                continue
-            p = params[k]
-            getattr(p, "weight_loader", default_weight_loader)(p, v)
-            loaded.add(k)
-        missing = [
-            k for k in params
-            if k.startswith(_AUDIO_WEIGHT_PREFIX) and k not in loaded
-        ]
-        if missing:
-            raise ValueError(
-                f"DuplexJev audio weights missing from audio/model.safetensors: {missing[:5]}"
             )
         return loaded
