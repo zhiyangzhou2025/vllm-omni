@@ -51,6 +51,19 @@ class SophonPcmController(DuplexPcmController):
     ) -> None:
         self._runner = runner
         self._closed = False
+
+        def clear_tool_result() -> None:
+            current = runner.session.runtime_config
+            if "sophon_tool_result" in current:
+                updated = dict(current)
+                updated.pop("sophon_tool_result", None)
+                runner.session.replace_runtime_config(updated)
+
+        async def publish_function_call(call: dict[str, str]) -> None:
+            # ModelChannel owns the tool-call ledger and the function_call.done
+            # event; the SessionOutput projection turns it into the wire events.
+            await runner.model.expose_function_call(call)
+
         self._replies = SophonReplies(
             stage,
             identity=identity,
@@ -63,7 +76,8 @@ class SophonPcmController(DuplexPcmController):
             language=language,
             tools=lambda: runner.session.runtime_config.get("sophon_tools") or None,
             pending_tool_result=lambda: runner.session.runtime_config.get("sophon_tool_result") or None,
-            on_function_call=None,
+            clear_tool_result=clear_tool_result,
+            on_function_call=publish_function_call,
         )
         self._turn = SophonTurnDriver(
             stage,

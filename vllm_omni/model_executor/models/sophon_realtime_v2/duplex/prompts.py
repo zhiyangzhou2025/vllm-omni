@@ -33,35 +33,13 @@ class UserTurn:
 class ToolMessage:
     """One tool call + result pair in a spoken turn's history.
 
-    ``call_xml`` is the assistant's ``<tool_call>`` block; ``result`` is the
-    text the tool returned (rendered as a ``role: "tool"`` message).
+    ``call_xml`` is the assistant's ``<tool_call>`` block (raw model content);
+    ``result`` is the text the tool returned (rendered as a ``role: "tool"``
+    message).
     """
 
     call_xml: str
     result: str
-
-
-import re as _re
-
-_FN_NAME_RE = _re.compile(r"<function=([^>\s]+)>")
-_FN_ARGS_RE = _re.compile(r"<parameter=([^>\s]+)>(.*?)</parameter>", _re.DOTALL)
-
-
-def _extract_function_name(call_xml: str) -> str:
-    m = _FN_NAME_RE.search(call_xml)
-    return m.group(1).strip() if m else ""
-
-
-def _extract_function_arguments(call_xml: str) -> dict[str, object]:
-    args: dict[str, object] = {}
-    for key, value in _FN_ARGS_RE.findall(call_xml):
-        value = value.strip()
-        try:
-            import json as _json
-            args[key] = _json.loads(value)
-        except Exception:
-            args[key] = value
-    return args
 
 
 @dataclass(frozen=True)
@@ -136,35 +114,12 @@ class SophonPromptBuilder:
 
         for turn in history[-HISTORY_TURNS:]:
             append_user(turn.user)
-            # Render tool call/result pairs interleaved in assistant message.
-            if turn.tool_messages:
-                # First tool call is part of the assistant's reply; subsequent
-                # ones appear as separate assistant turns after each tool result.
-                first = turn.tool_messages[0]
-                messages.append({
-                    "role": "assistant",
-                    "content": turn.assistant,
-                    "tool_calls": [{"type": "function", "function": {
-                        "name": _extract_function_name(first.call_xml),
-                        "arguments": _extract_function_arguments(first.call_xml),
-                    }}],
-                })
-                messages.append({"role": "tool", "content": first.result})
-                for tm in turn.tool_messages[1:]:
-                    messages.append({
-                        "role": "assistant",
-                        "content": "",
-                        "tool_calls": [{"type": "function", "function": {
-                            "name": _extract_function_name(tm.call_xml),
-                            "arguments": _extract_function_arguments(tm.call_xml),
-                        }}],
-                    })
-                    messages.append({"role": "tool", "content": tm.result})
-                # Final assistant text (what was actually spoken)
-                if turn.assistant:
-                    messages.append({"role": "assistant", "content": turn.assistant})
-            else:
-                messages.append({"role": "assistant", "content": turn.assistant})
+            # Mirror the official gateway's hist_msgs order: the raw tool-call
+            # messages precede the assistant's final spoken text.
+            for tm in turn.tool_messages:
+                messages.append({"role": "assistant", "content": tm.call_xml})
+                messages.append({"role": "tool", "content": tm.result})
+            messages.append({"role": "assistant", "content": turn.assistant})
         append_user(user)
         return messages, audio
 

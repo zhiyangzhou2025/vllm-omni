@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping, Sequence
-from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NoReturn
@@ -167,30 +166,15 @@ class SophonDuplexPlugin(DuplexModelPlugin):
         current: Mapping[str, object],
     ) -> dict[str, object]:
         updated = self._runtime(config)
+        # Like the official gateway, a session.update without tools keeps the
+        # tools an earlier update declared.
+        if "sophon_tools" not in updated and "sophon_tools" in current:
+            updated["sophon_tools"] = current["sophon_tools"]
         # Carry forward any pending tool result so it survives a session.update.
         pending = current.get("sophon_tool_result")
         if pending is not None:
             updated["sophon_tool_result"] = pending
         return updated
-
-    def parse_function_call(self, model_result: Mapping[str, object]) -> dict[str, str] | None:
-        """Recognise a tool call recorded by SophonStage0 in model_result.
-
-        Stage0 sets ``sophon_call_name`` and ``sophon_call_arguments`` in the
-        multimodal output dict when the Thinker emits a ``<tool_call>`` block.
-        Returns ``{"call_id": ..., "name": ..., "arguments": ...}`` or None.
-        """
-        name = model_result.get("sophon_call_name")
-        if not isinstance(name, str) or not name:
-            return None
-        arguments = model_result.get("sophon_call_arguments", "")
-        if not isinstance(arguments, str):
-            import json as _json
-            arguments = _json.dumps(arguments, ensure_ascii=False)
-        call_id = model_result.get("sophon_call_id", "")
-        if not isinstance(call_id, str) or not call_id:
-            return None
-        return {"call_id": call_id, "name": name, "arguments": arguments}
 
     def runtime_config_for_function_output(
         self,
@@ -220,10 +204,6 @@ class SophonDuplexPlugin(DuplexModelPlugin):
         updated = dict(runtime_config)
         updated["sophon_last_call_id"] = call_id
         return updated
-
-    def on_tool_call_settled(self, settlement: object) -> None:
-        # No session-level bookkeeping needed beyond what runtime_config carries.
-        pass
 
     async def prepare_runtime_config(
         self, config: DuplexSessionConfig, *, model_config: ModelConfig | None

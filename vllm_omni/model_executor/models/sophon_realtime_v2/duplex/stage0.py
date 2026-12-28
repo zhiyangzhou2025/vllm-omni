@@ -190,51 +190,46 @@ class SophonStage0:
         tools: list[object],
         on_thought: Callable[[str, bool], None],
         timeout_s: float,
-        tool_result: dict[str, object] | None = None,
+        carry: list[dict[str, object]] | None = None,
+        base_thought: str = "",
     ) -> dict[str, object] | None:
         """Thinker in tool mode: parse <tool_call> blocks; return first call or None.
 
-        When ``tool_result`` is provided (a previous call's output), it is
-        appended to the conversation as a carry block so the model can answer
-        from the result.  The return value is a dict
-        ``{"call_id", "name", "arguments"}`` when a tool call was detected, or
-        ``None`` when the model answered directly (caller reads thought text via
-        ``on_thought``).
+        ``carry`` holds the assistant/tool messages of earlier tool rounds in
+        this turn (the official gateway's ``carry``), and ``base_thought`` the
+        ``[called name(args) -> result]`` summary those rounds contribute to the
+        thought text. The return value is a dict ``{"call_id", "name",
+        "arguments"}`` when a tool call was detected, or ``None`` when the model
+        answered directly (caller reads thought text via ``on_thought``).
         """
-        # Build carry messages from tool_result if continuing after a prior call.
-        carry: list[dict[str, object]] = []
-        if tool_result:
-            call_xml_str = _build_call_xml(tool_result)
-            carry.append({
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [{"type": "function", "function": {
-                    "name": tool_result.get("name", ""),
-                    "arguments": tool_result.get("arguments", "{}"),
-                }}],
-            })
-            carry.append({"role": "tool", "content": str(tool_result.get("output", ""))})
+        carry = list(carry or [])
+
+        def emit(text: str, done: bool) -> None:
+            combined = (base_thought + "\n" + text).strip() if base_thought else text
+            on_thought(combined, done)
 
         raw = ""
         thought = ""
         closed = False
+        closed_emitted = False
 
         def collect(output: RequestOutput) -> bool:
-            nonlocal raw, thought, closed
+            # Tool mode must read past ``</think>``: the tool call is written in
+            # the content that follows it, so the stream is never stopped early.
+            nonlocal raw, thought, closed, closed_emitted
             raw += _completion(output).text
             prefix, marker, _ = raw.partition(_THOUGHT_END)
             closed = bool(marker)
             latest = _thought_text(prefix, closed=closed)
-            if latest != thought or closed:
+            if latest != thought or (closed and not closed_emitted):
                 thought = latest
-                on_thought(thought, closed)
-            return closed
+                closed_emitted = closed_emitted or closed
+                emit(thought, closed)
+            return False
 
         await self._stages.start(
             stage_id=0,
-            prompt=self._prompts.thinker(
-                user, history, identity=identity, tools=tools, carry=carry
-            ),
+            prompt=self._prompts.thinker(user, history, identity=identity, tools=tools, carry=carry),
             sampling_params=SamplingParams(
                 temperature=0, max_tokens=TOOL_BUDGET, output_kind=RequestOutputKind.DELTA
             ),
@@ -242,44 +237,43 @@ class SophonStage0:
             on_output=collect,
         )
 
-        # If the think block is not closed, force a budget conclusion.
-        if not closed:
-            conclusion = ""
-
-            def collect_conclusion(output: RequestOutput) -> bool:
-                nonlocal conclusion
-                conclusion = _completion(output).text.strip()
-                return False
-
-            prefix = thought + _BUDGET_SUFFIX
-            await self._stages.start(
-                stage_id=0,
-                prompt=self._prompts.thinker(
-                    user, history, identity=identity, tools=tools, carry=carry, reasoning_prefix=prefix
-                ),
-                sampling_params=SamplingParams(
-                    temperature=0, max_tokens=24, stop=["\n", _THOUGHT_END],
-                    output_kind=RequestOutputKind.FINAL_ONLY,
-                ),
-                timeout_s=timeout_s,
-                on_output=collect_conclusion,
-            )
-            on_thought(prefix + " " + (conclusion or "unknown"), True)
-            raw = raw + (conclusion or "")
-
-        # Extract content after </think> for tool call detection.
-        _, _, content = raw.partition(_THOUGHT_END)
-        calls = parse_calls(content)
-        if not calls:
+        # A closed think block followed by content may carry a tool call.
+        if closed:
+            _, _, content = raw.partition(_THOUGHT_END)
+            calls = parse_calls(content)
+            if calls:
+                call = calls[0]
+                return {
+                    "call_id": f"call_{uuid.uuid4().hex[:12]}",
+                    "name": str(call.get("name", "")),
+                    "arguments": json.dumps(call.get("arguments", {}), ensure_ascii=False),
+                }
             return None
 
-        # Return the first call with a fresh call_id.
-        call = calls[0]
-        return {
-            "call_id": f"call_{uuid.uuid4().hex[:12]}",
-            "name": str(call.get("name", "")),
-            "arguments": json.dumps(call.get("arguments", {}), ensure_ascii=False),
-        }
+        # The think block never closed within the budget: force a short
+        # conclusion, exactly like the non-tool path, and answer from it.
+        conclusion = ""
+
+        def collect_conclusion(output: RequestOutput) -> bool:
+            nonlocal conclusion
+            conclusion = _completion(output).text.strip()
+            return False
+
+        prefix = thought + _BUDGET_SUFFIX
+        await self._stages.start(
+            stage_id=0,
+            prompt=self._prompts.thinker(
+                user, history, identity=identity, tools=tools, carry=carry, reasoning_prefix=prefix
+            ),
+            sampling_params=SamplingParams(
+                temperature=0, max_tokens=24, stop=["\n", _THOUGHT_END],
+                output_kind=RequestOutputKind.FINAL_ONLY,
+            ),
+            timeout_s=timeout_s,
+            on_output=collect_conclusion,
+        )
+        emit(prefix + " " + (conclusion or "unknown"), True)
+        return None
 
     async def speak_clause(
         self,

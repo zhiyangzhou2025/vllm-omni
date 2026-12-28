@@ -7,6 +7,7 @@ import pytest
 from vllm_omni.model_executor.models.sophon_realtime_v2.duplex.prompts import (
     SophonPromptBuilder,
     SpokenTurn,
+    ToolMessage,
     UserTurn,
 )
 from vllm_omni.model_executor.models.sophon_realtime_v2.duplex.turn import turn_question
@@ -109,3 +110,46 @@ def test_unmatched_audio_placeholder_is_rejected(builder):
     prompts, _ = builder
     with pytest.raises(ValueError, match="one placeholder"):
         prompts.thinker(UserTurn(text="<|audio|>"), ())
+
+
+def test_thinker_passes_tools_to_the_chat_template(builder):
+    prompts, tokenizer = builder
+    tools = [{"type": "function", "name": "get_weather"}]
+    prompts.thinker(UserTurn(text="Weather?"), (), identity="Identity", tools=tools)
+    assert tokenizer.kwargs["tools"] == tools
+
+
+def test_thinker_omits_tools_when_none_are_declared(builder):
+    prompts, tokenizer = builder
+    prompts.thinker(UserTurn(text="Weather?"), (), identity="Identity")
+    assert "tools" not in tokenizer.kwargs
+
+
+def test_thinker_carry_follows_the_user_message(builder):
+    prompts, tokenizer = builder
+    carry = [
+        {"role": "assistant", "content": "<tool_call>\n<function=get_weather>\n</function>\n</tool_call>"},
+        {"role": "tool", "content": "sunny"},
+    ]
+    prompts.thinker(UserTurn(text="Weather?"), (), carry=carry)
+    assert tokenizer.messages[-3:] == [
+        {"role": "user", "content": "Weather?"},
+        *carry,
+    ]
+
+
+def test_history_renders_tool_messages_before_the_assistant_text(builder):
+    prompts, tokenizer = builder
+    turn = SpokenTurn(
+        UserTurn(text="Weather?"),
+        "It is sunny.",
+        (ToolMessage("<tool_call>\n<function=get_weather>\n</function>\n</tool_call>", "sunny"),),
+    )
+    prompts.thinker(UserTurn(text="Next"), (turn,))
+    assert tokenizer.messages == [
+        {"role": "user", "content": "Weather?"},
+        {"role": "assistant", "content": "<tool_call>\n<function=get_weather>\n</function>\n</tool_call>"},
+        {"role": "tool", "content": "sunny"},
+        {"role": "assistant", "content": "It is sunny."},
+        {"role": "user", "content": "Next"},
+    ]

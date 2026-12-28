@@ -27,6 +27,9 @@ import re
 # Maximum number of tool-call rounds per user turn (matches official default).
 TOOL_ROUNDS: int = 6
 
+# Seconds to wait for a function_call_output before continuing with an error text.
+TOOL_WAIT: float = 30.0
+
 # Budget suffix used when the thinker exceeds its reasoning budget.
 TOOL_BUDGET: int = 1200
 
@@ -98,3 +101,16 @@ def call_xml(name: str, arguments: dict[str, object] | str) -> str:
         for k, v in (arguments or {}).items()
     )
     return f"<tool_call>\n<function={name}>\n{params}</function>\n</tool_call>"
+
+
+def tool_result_note(name: str, arguments: dict[str, object] | str, output: str) -> str:
+    """One-line record of a completed call, prepended to the thought.
+
+    Mirrors the official gateway's ``[called name(args) -> out]`` summary so
+    the Speaker writes its answer from the result text.
+    """
+    if isinstance(arguments, str):
+        args_text = arguments
+    else:
+        args_text = json.dumps(arguments, ensure_ascii=False)
+    return f"[called {name}({args_text}) -> {str(output)[:600]}]"

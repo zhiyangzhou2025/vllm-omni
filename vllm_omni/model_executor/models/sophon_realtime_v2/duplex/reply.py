@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable
@@ -13,11 +14,11 @@ from typing import TYPE_CHECKING, Literal
 
 from vllm.logger import init_logger
 
-from vllm_omni.model_executor.models.sophon_realtime_v2.duplex.tool_calls import TOOL_FILLER
+from .tool_calls import TOOL_FILLER, TOOL_ROUNDS, TOOL_WAIT, call_xml, tool_result_note
 
 from .audio_input import SOPHON_INPUT_RATE, TurnInputEvent
 from .clause_policy import END_SECONDS, FILLERS, HOLD_SECONDS, QUIET_SECONDS, estimated_seconds, guarded
-from .prompts import HISTORY_TURNS, SpokenTurn, UserTurn
+from .prompts import HISTORY_TURNS, SpokenTurn, ToolMessage, UserTurn
 from .stage0 import SophonStage0, SpeakerClause
 from .turn import TurnAction
 
@@ -73,8 +74,8 @@ class _Reply:
     updated: asyncio.Event = field(default_factory=asyncio.Event)
     spoken: str = ""
     first_clause_at: float = 0.0
-    # Set by _think when the Thinker emits a tool call; consumed by _run.
-    _pending_call: dict[str, str] | None = None
+    # Completed tool call/result pairs in this turn, for history rendering.
+    tool_messages: tuple[ToolMessage, ...] = ()
 
     async def wait_for_thought(self, seconds: float) -> None:
         try:
@@ -125,7 +126,8 @@ class SophonReplies:
         language: Literal["en", "zh"] | Callable[[], Literal["en", "zh"]] = "en",
         tools: Callable[[], list[object] | None] | None = None,
         pending_tool_result: Callable[[], dict[str, object] | None] | None = None,
-        on_function_call: Callable[[dict[str, str]], None] | None = None,
+        clear_tool_result: Callable[[], None] | None = None,
+        on_function_call: Callable[[dict[str, str]], object] | None = None,
     ) -> None:
         self._language = language
         self._stage = stage
@@ -136,6 +138,7 @@ class SophonReplies:
         self._on_failure = on_failure
         self._tools = tools or (lambda: None)
         self._pending_tool_result = pending_tool_result or (lambda: None)
+        self._clear_tool_result = clear_tool_result or (lambda: None)
         self._on_function_call = on_function_call
         self._history: deque[SpokenTurn] = deque(maxlen=HISTORY_TURNS)
         self._current: _Reply | None = None
@@ -194,7 +197,7 @@ class SophonReplies:
     def _retire(self, reply: _Reply, *, merged: bool = False) -> None:
         self._current = None
         if not merged and reply.released.is_set() and reply.spoken.strip():
-            self._history.append(SpokenTurn(reply.user, reply.spoken.strip()))
+            self._history.append(SpokenTurn(reply.user, reply.spoken.strip(), reply.tool_messages))
 
     async def close(self) -> None:
         self.cancel()
@@ -204,26 +207,9 @@ class SophonReplies:
 
     async def _think(self, reply: _Reply) -> None:
         try:
-            tools = self._tools()
-            if tools:
-                # Tool mode: run Thinker; check for a tool call in the output.
-                tool_result = self._pending_tool_result()
-                call = await self._stage.think_with_tools(
-                    reply.user, reply.history,
-                    identity=self._identity,
-                    tools=tools,
-                    on_thought=reply.update,
-                    timeout_s=self._timeout_s,
-                    tool_result=tool_result,
-                )
-                if call is not None:
-                    reply._pending_call = call
-                    reply.update(reply.thought, True)
-                    return
-            else:
-                await self._stage.think(
-                    reply.user, reply.history, identity=self._identity, on_thought=reply.update, timeout_s=self._timeout_s
-                )
+            await self._stage.think(
+                reply.user, reply.history, identity=self._identity, on_thought=reply.update, timeout_s=self._timeout_s
+            )
         except Exception as exc:
             # Like the gateway, let the Speaker use the last available thought.
             logger.warning("Sophon Thinker failed: %s", type(exc).__name__)
@@ -231,21 +217,11 @@ class SophonReplies:
             reply.update(reply.thought, True)
 
     async def _run(self, reply: _Reply) -> None:
+        if self._tools():
+            await self._run_tool_mode(reply)
+            return
         thinker = asyncio.create_task(self._think(reply), name="sophon-thinker")
         try:
-            # Wait for the thinker to finish so we know if there is a tool call.
-            await asyncio.gather(thinker, return_exceptions=True)
-            call = getattr(reply, "_pending_call", None)
-            if call is not None:
-                # Tool call: speak filler then route to the tool call channel.
-                language = self._language() if callable(self._language) else self._language
-                filler = TOOL_FILLER.get(language, TOOL_FILLER["en"])
-                if filler:
-                    await self._speak_filler_and_finish(reply, filler)
-                # Notify the engine of the function call via the plugin callback.
-                if self._on_function_call is not None:
-                    self._on_function_call(call)
-                return
             await self._speak(reply)
             if self._current is reply and reply.output is not None:
                 await reply.output.finish()
@@ -267,17 +243,99 @@ class SophonReplies:
                 thinker.cancel()
                 await asyncio.gather(thinker, return_exceptions=True)
 
+    async def _run_tool_mode(self, reply: _Reply) -> None:
+        """Tool mode: nothing is spoken until the Thinker decides.
+
+        A tool call speaks the filler line, ends that response, publishes the
+        call, then waits (bounded) for the client's ``function_call_output``
+        and continues from the result in a new response.  Mirrors the official
+        gateway's ``thinker_tools`` loop (``TOOL_ROUNDS`` cap).
+        """
+        try:
+            carry: list[dict[str, object]] = []
+            base_thought = ""
+            for round_index in range(TOOL_ROUNDS):
+                tools = self._tools()
+                if not tools:
+                    break
+                reply.thought = base_thought
+                reply.thought_done = False
+                call = await self._stage.think_with_tools(
+                    reply.user,
+                    reply.history,
+                    identity=self._identity,
+                    tools=tools,
+                    on_thought=reply.update,
+                    timeout_s=self._timeout_s,
+                    carry=carry,
+                    base_thought=base_thought,
+                )
+                reply.update(reply.thought, True)
+                if call is None:
+                    await self._speak(reply)
+                    if self._current is reply and reply.output is not None:
+                        await reply.output.finish()
+                    return
+                # A tool call: speak the filler line, close that response, then
+                # publish the call on the wire.
+                await reply.released.wait()
+                language = self._language() if callable(self._language) else self._language
+                filler = TOOL_FILLER.get(language, TOOL_FILLER["en"])
+                if filler:
+                    await self._speak_filler_and_finish(reply, filler)
+                    reply.output = None
+                if self._on_function_call is not None:
+                    published = self._on_function_call(call)
+                    if inspect.isawaitable(published):
+                        await published
+                # Wait for the client's function_call_output.
+                output_text = await self._wait_for_tool_result(str(call.get("call_id", "")))
+                record_xml = call_xml(str(call.get("name", "")), str(call.get("arguments", "{}")))
+                carry.append({"role": "assistant", "content": record_xml})
+                carry.append({"role": "tool", "content": output_text})
+                reply.tool_messages = (*reply.tool_messages, ToolMessage(record_xml, output_text))
+                note = tool_result_note(str(call.get("name", "")), str(call.get("arguments", "{}")), output_text)
+                base_thought = (base_thought + "\n" + note).strip()
+            # Rounds exhausted or tools were withdrawn mid-turn: answer with
+            # whatever the thinker has.
+            await self._speak(reply)
+            if self._current is reply and reply.output is not None:
+                await reply.output.finish()
+        except asyncio.CancelledError:
+            if self._current is reply and reply.output is not None:
+                reply.output.abort(failed=False)
+            raise
+        except Exception as exc:
+            logger.warning("Sophon reply failed: %s", type(exc).__name__)
+            if self._current is reply and reply.released.is_set():
+                if reply.output is None:
+                    self._on_failure()
+                else:
+                    reply.output.abort(failed=True)
+        finally:
+            if self._current is reply:
+                self._retire(reply)
+
+    async def _wait_for_tool_result(self, call_id: str) -> str:
+        """Poll the session runtime for the accepted function_call_output text."""
+        deadline = asyncio.get_running_loop().time() + TOOL_WAIT
+        while asyncio.get_running_loop().time() < deadline:
+            result = self._pending_tool_result()
+            if isinstance(result, dict) and str(result.get("call_id", "")) == call_id:
+                self._clear_tool_result()
+                return str(result.get("output", ""))
+            await asyncio.sleep(0.05)
+        return "error: the tool did not answer in time"
+
     async def _speak_filler_and_finish(self, reply: _Reply, filler: str) -> None:
         """Speak a short filler line and drain output before a tool call response."""
         await reply.released.wait()
         if reply.output is None:
             reply.output = self._open_output()
             reply.first_clause_at = asyncio.get_running_loop().time()
-        try:
-            await reply.output.append(filler)
-            await reply.output.finish()
-        except Exception:
-            pass
+        await reply.output.append(filler)
+        await reply.output.finish()
+        reply.spoken += filler
 
     async def _write(self, reply: _Reply, prefix: str = "") -> SpeakerClause:
         reply.updated.clear()
