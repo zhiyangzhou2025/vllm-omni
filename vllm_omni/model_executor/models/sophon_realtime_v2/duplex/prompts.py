@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from .tool_calls import GUIDE
 from .turn import TurnQuestion
 
 if TYPE_CHECKING:
@@ -73,7 +74,10 @@ class SophonPromptBuilder:
         tools: list[object] | None = None,
         carry: list[dict[str, object]] | None = None,
     ) -> TextPrompt:
-        messages, audio, images = self._conversation(user, history, identity)
+        # Mirror the official gateway (gateway.py:200–207): append the tool-use
+        # guide to the system prompt when tools are declared.
+        effective_identity = (identity + GUIDE) if (tools and identity) else identity
+        messages, audio, images = self._conversation(user, history, effective_identity)
         if carry:
             messages.extend(carry)
         if reasoning_prefix is not None:

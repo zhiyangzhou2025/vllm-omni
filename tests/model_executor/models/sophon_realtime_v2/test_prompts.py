@@ -10,6 +10,7 @@ from vllm_omni.model_executor.models.sophon_realtime_v2.duplex.prompts import (
     ToolMessage,
     UserTurn,
 )
+from vllm_omni.model_executor.models.sophon_realtime_v2.duplex.tool_calls import GUIDE
 from vllm_omni.model_executor.models.sophon_realtime_v2.duplex.turn import turn_question
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -117,6 +118,19 @@ def test_thinker_passes_tools_to_the_chat_template(builder):
     tools = [{"type": "function", "name": "get_weather"}]
     prompts.thinker(UserTurn(text="Weather?"), (), identity="Identity", tools=tools)
     assert tokenizer.kwargs["tools"] == tools
+
+
+def test_thinker_appends_tool_guide_when_tools_are_declared(builder):
+    prompts, tokenizer = builder
+    tools = [{"type": "function", "name": "get_weather"}]
+    prompts.thinker(UserTurn(text="Weather?"), (), identity="Identity", tools=tools)
+    assert tokenizer.messages[0] == {"role": "system", "content": "Identity" + GUIDE}
+
+
+def test_thinker_leaves_identity_alone_without_tools(builder):
+    prompts, tokenizer = builder
+    prompts.thinker(UserTurn(text="Weather?"), (), identity="Identity")
+    assert tokenizer.messages[0] == {"role": "system", "content": "Identity"}
 
 
 def test_thinker_omits_tools_when_none_are_declared(builder):
