@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import json
+import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from itertools import islice
@@ -13,6 +15,7 @@ import regex
 from vllm import SamplingParams
 from vllm.sampling_params import RequestOutputKind
 
+from .tool_calls import TOOL_BUDGET, TOOL_ROUNDS, parse_calls
 from .turn import TURN_TOP_LOGPROBS
 
 if TYPE_CHECKING:
@@ -28,6 +31,20 @@ _THOUGHT_OPEN = "<think>"
 _THOUGHT_END = "</think>"
 _BUDGET_SUFFIX = "\n\nI have used up my reasoning budget, so I commit to the most likely answer now. The answer is:"
 _CLAUSE_END = regex.compile(r"[，。！？；!?;\n]|[,.](?=\s)")
+
+
+def _build_call_xml(tool_result: dict[str, object]) -> str:
+    """Reconstruct the assistant <tool_call> block from a settled tool result."""
+    name = str(tool_result.get("name", ""))
+    try:
+        args: dict[str, object] = json.loads(str(tool_result.get("arguments", "{}")))
+    except Exception:
+        args = {}
+    params = "".join(
+        f"<parameter={k}>\n{v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)}\n</parameter>\n"
+        for k, v in args.items()
+    )
+    return f"<tool_call>\n<function={name}>\n{params}</function>\n</tool_call>"
 _HAN = regex.compile(r"[一-鿿]")
 
 
@@ -163,6 +180,106 @@ class SophonStage0:
             on_output=collect_conclusion,
         )
         on_thought(prefix + " " + (conclusion or "unknown"), True)
+
+    async def think_with_tools(
+        self,
+        user: UserTurn,
+        history: Sequence[SpokenTurn],
+        *,
+        identity: str,
+        tools: list[object],
+        on_thought: Callable[[str, bool], None],
+        timeout_s: float,
+        tool_result: dict[str, object] | None = None,
+    ) -> dict[str, object] | None:
+        """Thinker in tool mode: parse <tool_call> blocks; return first call or None.
+
+        When ``tool_result`` is provided (a previous call's output), it is
+        appended to the conversation as a carry block so the model can answer
+        from the result.  The return value is a dict
+        ``{"call_id", "name", "arguments"}`` when a tool call was detected, or
+        ``None`` when the model answered directly (caller reads thought text via
+        ``on_thought``).
+        """
+        # Build carry messages from tool_result if continuing after a prior call.
+        carry: list[dict[str, object]] = []
+        if tool_result:
+            call_xml_str = _build_call_xml(tool_result)
+            carry.append({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"type": "function", "function": {
+                    "name": tool_result.get("name", ""),
+                    "arguments": tool_result.get("arguments", "{}"),
+                }}],
+            })
+            carry.append({"role": "tool", "content": str(tool_result.get("output", ""))})
+
+        raw = ""
+        thought = ""
+        closed = False
+
+        def collect(output: RequestOutput) -> bool:
+            nonlocal raw, thought, closed
+            raw += _completion(output).text
+            prefix, marker, _ = raw.partition(_THOUGHT_END)
+            closed = bool(marker)
+            latest = _thought_text(prefix, closed=closed)
+            if latest != thought or closed:
+                thought = latest
+                on_thought(thought, closed)
+            return closed
+
+        await self._stages.start(
+            stage_id=0,
+            prompt=self._prompts.thinker(
+                user, history, identity=identity, tools=tools, carry=carry
+            ),
+            sampling_params=SamplingParams(
+                temperature=0, max_tokens=TOOL_BUDGET, output_kind=RequestOutputKind.DELTA
+            ),
+            timeout_s=timeout_s,
+            on_output=collect,
+        )
+
+        # If the think block is not closed, force a budget conclusion.
+        if not closed:
+            conclusion = ""
+
+            def collect_conclusion(output: RequestOutput) -> bool:
+                nonlocal conclusion
+                conclusion = _completion(output).text.strip()
+                return False
+
+            prefix = thought + _BUDGET_SUFFIX
+            await self._stages.start(
+                stage_id=0,
+                prompt=self._prompts.thinker(
+                    user, history, identity=identity, tools=tools, carry=carry, reasoning_prefix=prefix
+                ),
+                sampling_params=SamplingParams(
+                    temperature=0, max_tokens=24, stop=["\n", _THOUGHT_END],
+                    output_kind=RequestOutputKind.FINAL_ONLY,
+                ),
+                timeout_s=timeout_s,
+                on_output=collect_conclusion,
+            )
+            on_thought(prefix + " " + (conclusion or "unknown"), True)
+            raw = raw + (conclusion or "")
+
+        # Extract content after </think> for tool call detection.
+        _, _, content = raw.partition(_THOUGHT_END)
+        calls = parse_calls(content)
+        if not calls:
+            return None
+
+        # Return the first call with a fresh call_id.
+        call = calls[0]
+        return {
+            "call_id": f"call_{uuid.uuid4().hex[:12]}",
+            "name": str(call.get("name", "")),
+            "arguments": json.dumps(call.get("arguments", {}), ensure_ascii=False),
+        }
 
     async def speak_clause(
         self,

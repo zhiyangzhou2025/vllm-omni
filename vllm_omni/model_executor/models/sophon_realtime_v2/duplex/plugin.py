@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NoReturn
@@ -109,6 +110,9 @@ class SophonDuplexPlugin(DuplexModelPlugin):
             supports_realtime_endpoint=True,
             supports_multi_session=max_sessions > 1,
             supports_multi_session_same_replica=max_sessions > 1,
+            tool_mode="declared",
+            function_call_output_continuation="automatic",
+            max_tools=None,
             adapter_patterns=["chunk_group_append"],
             signal_sources=["model_native"],
             stage_handoff_transport="stage_connector",
@@ -151,7 +155,75 @@ class SophonDuplexPlugin(DuplexModelPlugin):
             raise DuplexRuntimeConfigError(f"Unsupported Sophon voice: {voice!r}")
         if config.extra_body.get("realtime_turn_detection") is not None:
             raise DuplexRuntimeConfigError("Sophon requires turn_detection=null")
-        return {"language": language, "voice": voice}
+        result: dict[str, object] = {"language": language, "voice": voice}
+        tools = config.extra_body.get("realtime_tools")
+        if isinstance(tools, list):
+            result["sophon_tools"] = list(tools)
+        return result
+
+    def runtime_config_for_update(
+        self,
+        config: DuplexSessionConfig,
+        current: Mapping[str, object],
+    ) -> dict[str, object]:
+        updated = self._runtime(config)
+        # Carry forward any pending tool result so it survives a session.update.
+        pending = current.get("sophon_tool_result")
+        if pending is not None:
+            updated["sophon_tool_result"] = pending
+        return updated
+
+    def parse_function_call(self, model_result: Mapping[str, object]) -> dict[str, str] | None:
+        """Recognise a tool call recorded by SophonStage0 in model_result.
+
+        Stage0 sets ``sophon_call_name`` and ``sophon_call_arguments`` in the
+        multimodal output dict when the Thinker emits a ``<tool_call>`` block.
+        Returns ``{"call_id": ..., "name": ..., "arguments": ...}`` or None.
+        """
+        name = model_result.get("sophon_call_name")
+        if not isinstance(name, str) or not name:
+            return None
+        arguments = model_result.get("sophon_call_arguments", "")
+        if not isinstance(arguments, str):
+            import json as _json
+            arguments = _json.dumps(arguments, ensure_ascii=False)
+        call_id = model_result.get("sophon_call_id", "")
+        if not isinstance(call_id, str) or not call_id:
+            return None
+        return {"call_id": call_id, "name": name, "arguments": arguments}
+
+    def runtime_config_for_function_output(
+        self,
+        config: DuplexSessionConfig,
+        current: Mapping[str, object],
+        item: Mapping[str, object],
+        *,
+        history_len: int | None = None,
+    ) -> dict[str, object]:
+        """Fold the tool result into runtime config so the next thinker call can use it."""
+        updated = dict(current)
+        updated["sophon_tool_result"] = {
+            "call_id": item.get("call_id", ""),
+            "name": item.get("name", ""),
+            "arguments": item.get("arguments", ""),
+            "output": item.get("output", ""),
+        }
+        return updated
+
+    def note_published_function_call(
+        self,
+        runtime_config: Mapping[str, object],
+        *,
+        call_id: str,
+        history_len: int,
+    ) -> dict[str, object]:
+        updated = dict(runtime_config)
+        updated["sophon_last_call_id"] = call_id
+        return updated
+
+    def on_tool_call_settled(self, settlement: object) -> None:
+        # No session-level bookkeeping needed beyond what runtime_config carries.
+        pass
 
     async def prepare_runtime_config(
         self, config: DuplexSessionConfig, *, model_config: ModelConfig | None
@@ -164,11 +236,6 @@ class SophonDuplexPlugin(DuplexModelPlugin):
                     self._assets = await asyncio.to_thread(_Assets.load, Path(model_config.model))
                 except (OSError, ValueError) as exc:
                     raise DuplexRuntimeConfigError("Sophon requires a complete local v2 checkpoint package") from exc
-        return self._runtime(config)
-
-    def runtime_config_for_update(
-        self, config: DuplexSessionConfig, current: Mapping[str, object]
-    ) -> dict[str, object]:
         return self._runtime(config)
 
     def create_pcm_controller(self, runner: DuplexSessionRunner) -> SophonPcmController:

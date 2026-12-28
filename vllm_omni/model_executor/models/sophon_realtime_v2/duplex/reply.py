@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Literal
 
 from vllm.logger import init_logger
 
+from vllm_omni.model_executor.models.sophon_realtime_v2.duplex.tool_calls import TOOL_FILLER
+
 from .audio_input import SOPHON_INPUT_RATE, TurnInputEvent
 from .clause_policy import END_SECONDS, FILLERS, HOLD_SECONDS, QUIET_SECONDS, estimated_seconds, guarded
 from .prompts import HISTORY_TURNS, SpokenTurn, UserTurn
@@ -56,7 +58,7 @@ class ReplyOutput(ABC):
         """Invalidate delivery synchronously; the session owns downstream cleanup."""
 
 
-@dataclass(eq=False, slots=True)
+@dataclass(eq=False)
 class _Reply:
     user: UserTurn
     history: tuple[SpokenTurn, ...]
@@ -71,6 +73,8 @@ class _Reply:
     updated: asyncio.Event = field(default_factory=asyncio.Event)
     spoken: str = ""
     first_clause_at: float = 0.0
+    # Set by _think when the Thinker emits a tool call; consumed by _run.
+    _pending_call: dict[str, str] | None = None
 
     async def wait_for_thought(self, seconds: float) -> None:
         try:
@@ -119,6 +123,9 @@ class SophonReplies:
         open_output: Callable[[], ReplyOutput],
         on_failure: Callable[[], None],
         language: Literal["en", "zh"] | Callable[[], Literal["en", "zh"]] = "en",
+        tools: Callable[[], list[object] | None] | None = None,
+        pending_tool_result: Callable[[], dict[str, object] | None] | None = None,
+        on_function_call: Callable[[dict[str, str]], None] | None = None,
     ) -> None:
         self._language = language
         self._stage = stage
@@ -127,6 +134,9 @@ class SophonReplies:
         self._timeout_s = timeout_s
         self._open_output = open_output
         self._on_failure = on_failure
+        self._tools = tools or (lambda: None)
+        self._pending_tool_result = pending_tool_result or (lambda: None)
+        self._on_function_call = on_function_call
         self._history: deque[SpokenTurn] = deque(maxlen=HISTORY_TURNS)
         self._current: _Reply | None = None
         self._tasks: set[asyncio.Task[None]] = set()
@@ -194,9 +204,26 @@ class SophonReplies:
 
     async def _think(self, reply: _Reply) -> None:
         try:
-            await self._stage.think(
-                reply.user, reply.history, identity=self._identity, on_thought=reply.update, timeout_s=self._timeout_s
-            )
+            tools = self._tools()
+            if tools:
+                # Tool mode: run Thinker; check for a tool call in the output.
+                tool_result = self._pending_tool_result()
+                call = await self._stage.think_with_tools(
+                    reply.user, reply.history,
+                    identity=self._identity,
+                    tools=tools,
+                    on_thought=reply.update,
+                    timeout_s=self._timeout_s,
+                    tool_result=tool_result,
+                )
+                if call is not None:
+                    reply._pending_call = call
+                    reply.update(reply.thought, True)
+                    return
+            else:
+                await self._stage.think(
+                    reply.user, reply.history, identity=self._identity, on_thought=reply.update, timeout_s=self._timeout_s
+                )
         except Exception as exc:
             # Like the gateway, let the Speaker use the last available thought.
             logger.warning("Sophon Thinker failed: %s", type(exc).__name__)
@@ -206,6 +233,19 @@ class SophonReplies:
     async def _run(self, reply: _Reply) -> None:
         thinker = asyncio.create_task(self._think(reply), name="sophon-thinker")
         try:
+            # Wait for the thinker to finish so we know if there is a tool call.
+            await asyncio.gather(thinker, return_exceptions=True)
+            call = getattr(reply, "_pending_call", None)
+            if call is not None:
+                # Tool call: speak filler then route to the tool call channel.
+                language = self._language() if callable(self._language) else self._language
+                filler = TOOL_FILLER.get(language, TOOL_FILLER["en"])
+                if filler:
+                    await self._speak_filler_and_finish(reply, filler)
+                # Notify the engine of the function call via the plugin callback.
+                if self._on_function_call is not None:
+                    self._on_function_call(call)
+                return
             await self._speak(reply)
             if self._current is reply and reply.output is not None:
                 await reply.output.finish()
@@ -223,8 +263,21 @@ class SophonReplies:
         finally:
             if self._current is reply:
                 self._retire(reply)
-            thinker.cancel()
-            await asyncio.gather(thinker, return_exceptions=True)
+            if not thinker.done():
+                thinker.cancel()
+                await asyncio.gather(thinker, return_exceptions=True)
+
+    async def _speak_filler_and_finish(self, reply: _Reply, filler: str) -> None:
+        """Speak a short filler line and drain output before a tool call response."""
+        await reply.released.wait()
+        if reply.output is None:
+            reply.output = self._open_output()
+            reply.first_clause_at = asyncio.get_running_loop().time()
+        try:
+            await reply.output.append(filler)
+            await reply.output.finish()
+        except Exception:
+            pass
 
     async def _write(self, reply: _Reply, prefix: str = "") -> SpeakerClause:
         reply.updated.clear()

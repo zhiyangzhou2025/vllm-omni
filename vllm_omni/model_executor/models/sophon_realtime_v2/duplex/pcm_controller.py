@@ -61,6 +61,9 @@ class SophonPcmController(DuplexPcmController):
             ),
             on_failure=lambda: runner.out.emit_error("sophon_reply_failed", "Sophon could not produce a reply"),
             language=language,
+            tools=lambda: runner.session.runtime_config.get("sophon_tools") or None,
+            pending_tool_result=lambda: runner.session.runtime_config.get("sophon_tool_result") or None,
+            on_function_call=None,
         )
         self._turn = SophonTurnDriver(
             stage,

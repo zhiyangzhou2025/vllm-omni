@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from .turn import TurnQuestion
@@ -30,9 +30,45 @@ class UserTurn:
 
 
 @dataclass(frozen=True, slots=True)
+class ToolMessage:
+    """One tool call + result pair in a spoken turn's history.
+
+    ``call_xml`` is the assistant's ``<tool_call>`` block; ``result`` is the
+    text the tool returned (rendered as a ``role: "tool"`` message).
+    """
+
+    call_xml: str
+    result: str
+
+
+import re as _re
+
+_FN_NAME_RE = _re.compile(r"<function=([^>\s]+)>")
+_FN_ARGS_RE = _re.compile(r"<parameter=([^>\s]+)>(.*?)</parameter>", _re.DOTALL)
+
+
+def _extract_function_name(call_xml: str) -> str:
+    m = _FN_NAME_RE.search(call_xml)
+    return m.group(1).strip() if m else ""
+
+
+def _extract_function_arguments(call_xml: str) -> dict[str, object]:
+    args: dict[str, object] = {}
+    for key, value in _FN_ARGS_RE.findall(call_xml):
+        value = value.strip()
+        try:
+            import json as _json
+            args[key] = _json.loads(value)
+        except Exception:
+            args[key] = value
+    return args
+
+
+@dataclass(frozen=True)
 class SpokenTurn:
     user: UserTurn
     assistant: str
+    tool_messages: tuple[ToolMessage, ...] = field(default_factory=tuple)
 
 
 class SophonPromptBuilder:
@@ -53,11 +89,15 @@ class SophonPromptBuilder:
         *,
         identity: str = "",
         reasoning_prefix: str | None = None,
+        tools: list[object] | None = None,
+        carry: list[dict[str, object]] | None = None,
     ) -> TextPrompt:
         messages, audio = self._conversation(user, history, identity)
+        if carry:
+            messages.extend(carry)
         if reasoning_prefix is not None:
             messages.append({"role": "assistant", "reasoning": reasoning_prefix, "content": ""})
-        return self._render(messages, audio, enable_thinking=True, prefill_think=reasoning_prefix is not None)
+        return self._render(messages, audio, enable_thinking=True, prefill_think=reasoning_prefix is not None, tools=tools)
 
     def speaker(
         self,
@@ -79,9 +119,9 @@ class SophonPromptBuilder:
     @staticmethod
     def _conversation(
         user: UserTurn, history: Sequence[SpokenTurn], system_prompt: str
-    ) -> tuple[list[dict[str, str]], list[np.ndarray]]:
-        messages = [{"role": "system", "content": system_prompt}] if system_prompt else []
-        audio = []
+    ) -> tuple[list[dict[str, object]], list[np.ndarray]]:
+        messages: list[dict[str, object]] = [{"role": "system", "content": system_prompt}] if system_prompt else []
+        audio: list[np.ndarray] = []
 
         def append_user(turn: UserTurn) -> None:
             parts = []
@@ -96,28 +136,59 @@ class SophonPromptBuilder:
 
         for turn in history[-HISTORY_TURNS:]:
             append_user(turn.user)
-            messages.append({"role": "assistant", "content": turn.assistant})
+            # Render tool call/result pairs interleaved in assistant message.
+            if turn.tool_messages:
+                # First tool call is part of the assistant's reply; subsequent
+                # ones appear as separate assistant turns after each tool result.
+                first = turn.tool_messages[0]
+                messages.append({
+                    "role": "assistant",
+                    "content": turn.assistant,
+                    "tool_calls": [{"type": "function", "function": {
+                        "name": _extract_function_name(first.call_xml),
+                        "arguments": _extract_function_arguments(first.call_xml),
+                    }}],
+                })
+                messages.append({"role": "tool", "content": first.result})
+                for tm in turn.tool_messages[1:]:
+                    messages.append({
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{"type": "function", "function": {
+                            "name": _extract_function_name(tm.call_xml),
+                            "arguments": _extract_function_arguments(tm.call_xml),
+                        }}],
+                    })
+                    messages.append({"role": "tool", "content": tm.result})
+                # Final assistant text (what was actually spoken)
+                if turn.assistant:
+                    messages.append({"role": "assistant", "content": turn.assistant})
+            else:
+                messages.append({"role": "assistant", "content": turn.assistant})
         append_user(user)
         return messages, audio
 
     def _render(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, object]],
         audio: list[np.ndarray],
         *,
         enable_thinking: bool,
         prefill_last: bool = False,
         prefill_think: bool = False,
+        tools: list[object] | None = None,
     ) -> TextPrompt:
-        rendered = self._tokenizer.apply_chat_template(
-            messages,
-            chat_template=self._template,
-            tokenize=False,
-            add_generation_prompt=not (prefill_last or prefill_think),
-            enable_thinking=enable_thinking,
-            prefill_last=prefill_last,
-            prefill_think=prefill_think,
-        )
+        kwargs: dict[str, object] = {
+            "chat_template": self._template,
+            "tokenize": False,
+            "add_generation_prompt": not (prefill_last or prefill_think),
+            "enable_thinking": enable_thinking,
+            "prefill_last": prefill_last,
+            "prefill_think": prefill_think,
+        }
+        if tools:
+            kwargs["tools"] = tools
+        rendered = self._tokenizer.apply_chat_template(messages, **kwargs)
         if rendered.count(_AUDIO_TOKEN) != len(audio):
             raise ValueError("Sophon prompt must contain one placeholder for each audio snapshot")
         # A token-ID dict takes the DuplexStagePort fast path and skips audio
