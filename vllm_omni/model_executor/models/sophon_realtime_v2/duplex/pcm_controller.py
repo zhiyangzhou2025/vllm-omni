@@ -33,6 +33,29 @@ if TYPE_CHECKING:
     from .talker_input import SophonTalkerInput
 
 
+class VisionSlot:
+    """Newest-picture TTL slot (the official gateway's ``se.frame`` / VIS_TTL)."""
+
+    def __init__(self, ttl_s: float = 10.0, clock: Callable[[], float] | None = None) -> None:
+        import time as _time
+
+        self._ttl = ttl_s
+        self._clock = clock or _time.monotonic
+        self._frame: tuple[float, str] | None = None
+
+    def note(self, url: str | None) -> None:
+        self._frame = (self._clock(), url) if url else None
+
+    def current(self) -> str | None:
+        frame = self._frame
+        if frame is None:
+            return None
+        arrived, url = frame
+        if url is None or self._clock() - arrived > self._ttl:
+            return None
+        return url
+
+
 class SophonPcmController(DuplexPcmController):
     def __init__(
         self,
@@ -99,25 +122,8 @@ class SophonPcmController(DuplexPcmController):
                 })
 
         # ---- vision: newest-picture TTL slot (official gateway VIS_TTL) ---- #
-        frame_box: dict[str, tuple[float, str] | None] = {"frame": None}
-
-        def note_image(url: str | None) -> None:
-            import time as _time
-
-            frame_box["frame"] = (_time.monotonic(), url) if url else None
-
-        def current_image() -> str | None:
-            import time as _time
-
-            frame = frame_box["frame"]
-            if frame is None:
-                return None
-            arrived, url = frame
-            if url is None or _time.monotonic() - arrived > 10.0:
-                return None
-            return url
-
-        self._note_image = note_image
+        vision = VisionSlot()
+        self._vision = vision
 
         self._replies = SophonReplies(
             stage,
@@ -135,7 +141,7 @@ class SophonPcmController(DuplexPcmController):
             on_function_call=publish_function_call,
             wait_for_tool_result=wait_for_tool_result,
             on_thought_event=emit_thought_event,
-            current_image=current_image,
+            current_image=vision.current,
         )
         self._turn = SophonTurnDriver(
             stage,
@@ -204,13 +210,13 @@ class SophonPcmController(DuplexPcmController):
         if not isinstance(raw, str) or not raw:
             return
         url = raw if raw.startswith("data:image/") else ("data:image/jpeg;base64," + raw)
-        self._note_image(url)
+        self._vision.note(url)
 
     def clear_image(self) -> None:
         """Drop the stored picture immediately (input_image_buffer.clear)."""
         if self._closed:
             return
-        self._note_image(None)
+        self._vision.note(None)
 
     async def clear_input(self, *, cancel_unpublished: bool = False) -> None:
         self._replies.cancel_pending(cancel_unpublished=cancel_unpublished)
