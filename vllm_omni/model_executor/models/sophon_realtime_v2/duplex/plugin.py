@@ -158,6 +158,9 @@ class SophonDuplexPlugin(DuplexModelPlugin):
         tools = config.extra_body.get("realtime_tools")
         if isinstance(tools, list):
             result["sophon_tools"] = list(tools)
+        if "thought_events" in config.extra_body:
+            # Explicit key: honor both enabling and disabling mid-session.
+            result["sophon_thought_events"] = bool(config.extra_body.get("thought_events"))
         return result
 
     def runtime_config_for_update(
@@ -170,6 +173,10 @@ class SophonDuplexPlugin(DuplexModelPlugin):
         # tools an earlier update declared.
         if "sophon_tools" not in updated and "sophon_tools" in current:
             updated["sophon_tools"] = current["sophon_tools"]
+        # Same carry-forward for the thought-event flag when the update does
+        # not mention it explicitly.
+        if "sophon_thought_events" not in updated and "sophon_thought_events" in current:
+            updated["sophon_thought_events"] = current["sophon_thought_events"]
         # Carry forward any pending tool result so it survives a session.update.
         pending = current.get("sophon_tool_result")
         if pending is not None:

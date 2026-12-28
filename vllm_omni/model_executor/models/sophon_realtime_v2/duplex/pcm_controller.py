@@ -88,6 +88,16 @@ class SophonPcmController(DuplexPcmController):
         async def publish_function_call(call: dict[str, str], filler_response_id: str | None = None) -> None:
             await runner.model.expose_function_call(call, response_id=filler_response_id)
 
+        def emit_thought_event(kind: str, delta: str) -> None:
+            # Mirrors the official gateway's opt-in thought events: emitted only
+            # when the client set extra_body.thought_events on the session.
+            if runner.session.runtime_config.get("sophon_thought_events"):
+                runner.out.emit({
+                    "type": kind,
+                    "session_id": runner.session.session_id,
+                    **({"delta": delta} if kind == "thought.delta" else {}),
+                })
+
         self._replies = SophonReplies(
             stage,
             identity=identity,
@@ -103,6 +113,7 @@ class SophonPcmController(DuplexPcmController):
             clear_tool_result=clear_tool_result,
             on_function_call=publish_function_call,
             wait_for_tool_result=wait_for_tool_result,
+            on_thought_event=emit_thought_event,
         )
         self._turn = SophonTurnDriver(
             stage,

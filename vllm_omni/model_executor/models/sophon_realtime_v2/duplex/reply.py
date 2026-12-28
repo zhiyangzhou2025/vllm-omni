@@ -79,6 +79,10 @@ class _Reply:
     first_clause_at: float = 0.0
     # Completed tool call/result pairs in this turn, for history rendering.
     tool_messages: tuple[ToolMessage, ...] = ()
+    # Thought-event state: last snapshot pushed as delta, done flag sent.
+    # Only populated when on_thought_event is wired in; harmless otherwise.
+    _thought_emitted: str = ""
+    _thought_event_done: bool = False
 
     async def wait_for_thought(self, seconds: float) -> None:
         try:
@@ -132,6 +136,7 @@ class SophonReplies:
         clear_tool_result: Callable[[], None] | None = None,
         on_function_call: Callable[[dict[str, str], str | None], object] | None = None,
         wait_for_tool_result: Callable[[str, float], object] | None = None,
+        on_thought_event: Callable[[str, str], None] | None = None,
     ) -> None:
         self._language = language
         self._stage = stage
@@ -145,12 +150,35 @@ class SophonReplies:
         self._clear_tool_result = clear_tool_result or (lambda: None)
         self._on_function_call = on_function_call
         self._wait_for_tool_result_fn = wait_for_tool_result
+        self._on_thought_event = on_thought_event
         self._history: deque[SpokenTurn] = deque(maxlen=HISTORY_TURNS)
         self._current: _Reply | None = None
         self._tasks: set[asyncio.Task[None]] = set()
 
     def last_said(self) -> str:
         return self._history[-1].assistant if self._history else ""
+
+    def _make_thought_emitter(self, reply: _Reply) -> Callable[[str, bool], None]:
+        """Wrap reply.update to also emit thought.delta / thought.done events."""
+        on_event = self._on_thought_event
+
+        def emit(thought: str, done: bool) -> None:
+            reply.update(thought, done)
+            if on_event is None:
+                return
+            # Emit incremental delta since last emitted snapshot.
+            already = reply._thought_emitted
+            if thought != already:
+                delta = thought[len(already):]
+                if delta:
+                    on_event("thought.delta", delta)
+                reply._thought_emitted = thought
+            # Emit thought.done exactly once per reply.
+            if done and not reply._thought_event_done:
+                reply._thought_event_done = True
+                on_event("thought.done", "")
+
+        return emit
 
     def on_action(self, event: TurnInputEvent) -> np.ndarray | None:
         """Only a new onset may return PCM to prepend to the current input."""
@@ -213,7 +241,8 @@ class SophonReplies:
     async def _think(self, reply: _Reply) -> None:
         try:
             await self._stage.think(
-                reply.user, reply.history, identity=self._identity, on_thought=reply.update, timeout_s=self._timeout_s
+                reply.user, reply.history, identity=self._identity,
+                on_thought=self._make_thought_emitter(reply), timeout_s=self._timeout_s
             )
         except Exception as exc:
             # Like the gateway, let the Speaker use the last available thought.
@@ -270,7 +299,7 @@ class SophonReplies:
                     reply.history,
                     identity=self._identity,
                     tools=tools,
-                    on_thought=reply.update,
+                    on_thought=self._make_thought_emitter(reply),
                     timeout_s=self._timeout_s,
                     carry=carry,
                     base_thought=base_thought,
@@ -300,6 +329,9 @@ class SophonReplies:
                 carry.append({"role": "assistant", "content": record_xml})
                 carry.append({"role": "tool", "content": output_text})
                 reply.tool_messages = (*reply.tool_messages, ToolMessage(record_xml, output_text))
+                # Each tool round runs a fresh thinker stream: like the official
+                # gateway, allow another thought.done when that stream closes.
+                reply._thought_event_done = False
                 note = tool_result_note(str(call.get("name", "")), str(call.get("arguments", "{}")), output_text)
                 base_thought = (base_thought + "\n" + note).strip()
             # Rounds exhausted or tools were withdrawn mid-turn: answer with
