@@ -31,11 +31,13 @@ from typing import cast
 from vllm_omni.engine.duplex.commands import (
     AckPlayback,
     AppendAudio,
+    AppendImage,
     AppendText,
     BargeIn,
     CancelFunctionCall,
     CancelInput,
     CancelResponse,
+    ClearImage,
     ClearInput,
     ClearOutputAudio,
     CloseSession,
@@ -229,6 +231,26 @@ def translate_realtime_command(
 
     if event_type == "input_audio_buffer.clear":
         return ClearInput(event_id=event_id)
+
+    if event_type in {"input_image_buffer.append", "input_image.append", "session.input_image.append"}:
+        raw_image = payload.get("image")
+        if not isinstance(raw_image, str) or not raw_image:
+            nested = payload.get("image_url")
+            raw_image = nested.get("url") if isinstance(nested, dict) else nested
+        if not isinstance(raw_image, str) or not raw_image:
+            raw_image = payload.get("frame")
+        if not isinstance(raw_image, str) or not raw_image:
+            raise DuplexCommandError(
+                "input_image_buffer.append requires image", code="bad_event", event_id=event_id
+            )
+        data_part = raw_image.split(",", 1)[1] if raw_image.startswith("data:") else raw_image
+        image_error = validate_realtime_video_frames([data_part], None)
+        if image_error:
+            raise DuplexCommandError(image_error, code="invalid_image", event_id=event_id)
+        return AppendImage(event_id=event_id, image=raw_image)
+
+    if event_type == "input_image_buffer.clear":
+        return ClearImage(event_id=event_id)
 
     if event_type == "output_audio_buffer.clear":
         response_id = payload.get("response_id")

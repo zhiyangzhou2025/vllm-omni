@@ -137,6 +137,7 @@ class SophonReplies:
         on_function_call: Callable[[dict[str, str], str | None], object] | None = None,
         wait_for_tool_result: Callable[[str, float], object] | None = None,
         on_thought_event: Callable[[str, str], None] | None = None,
+        current_image: Callable[[], str | None] | None = None,
     ) -> None:
         self._language = language
         self._stage = stage
@@ -151,6 +152,7 @@ class SophonReplies:
         self._on_function_call = on_function_call
         self._wait_for_tool_result_fn = wait_for_tool_result
         self._on_thought_event = on_thought_event
+        self._current_image = current_image or (lambda: None)
         self._history: deque[SpokenTurn] = deque(maxlen=HISTORY_TURNS)
         self._current: _Reply | None = None
         self._tasks: set[asyncio.Task[None]] = set()
@@ -206,7 +208,10 @@ class SophonReplies:
         assert self._current is None
         language = self._language() if callable(self._language) else self._language
         instructions = self._instructions() if callable(self._instructions) else self._instructions
-        reply = _Reply(UserTurn(audio), tuple(self._history), instructions, FILLERS[language])
+        # The newest picture within its TTL rides with the next user turn,
+        # exactly like the official gateway's start_reply/release path.
+        user = UserTurn(audio, image=self._current_image())
+        reply = _Reply(user, tuple(self._history), instructions, FILLERS[language])
         self._current = reply
         reply.task = asyncio.create_task(self._run(reply), name="sophon-reply")
         self._tasks.add(reply.task)

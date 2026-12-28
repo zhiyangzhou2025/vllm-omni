@@ -41,12 +41,14 @@ from vllm_omni.engine import CONTEXT_LENGTH_EXCEEDED
 from vllm_omni.engine.duplex.commands import (
     AckPlayback,
     AppendAudio,
+    AppendImage,
     AppendText,
     AudioWritten,
     BargeIn,
     CancelFunctionCall,
     CancelInput,
     CancelResponse,
+    ClearImage,
     ClearInput,
     ClearOutputAudio,
     CloseSession,
@@ -1307,6 +1309,19 @@ class DuplexSessionRunner:
             await self._on_cancel(payload)
         elif event_type == "turn.signal":
             await self.control.on_turn_signal(payload)
+        elif event_type in {
+            "input_image_buffer.append",
+            "input_image.append",
+            "session.input_image.append",
+        }:
+            if self._pcm_controller is not None:
+                self._pcm_controller.append_image(payload)
+            else:
+                self._emit_error("unknown_event", f"Unknown duplex event: {event_type}")
+        elif event_type == "input_image_buffer.clear":
+            if self._pcm_controller is not None:
+                self._pcm_controller.clear_image()
+            # else: silently ignore — no pcm controller means no image state to clear
         else:
             self._emit_error("unknown_event", f"Unknown duplex event: {event_type}")
 
@@ -1381,6 +1396,16 @@ class DuplexSessionRunner:
             if self._pcm_controller is not None:
                 await self._pcm_controller.clear_input()
             self._on_clear_input()
+        elif isinstance(command, AppendImage):
+            if self._pcm_controller is not None:
+                self._pcm_controller.append_image({"image": command.image})
+            else:
+                self._emit_error(
+                    "bad_event", "This model does not accept image input", event_id=command.event_id
+                )
+        elif isinstance(command, ClearImage):
+            if self._pcm_controller is not None:
+                self._pcm_controller.clear_image()
         elif isinstance(command, CancelResponse):
             control = resolve_cancel_response(projector, command)
             self._emit_events(control.events)

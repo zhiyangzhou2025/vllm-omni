@@ -156,6 +156,27 @@ class CloseSession(RealtimeCommand):
     reason: str = "client_close"
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AppendImage(RealtimeCommand):
+    """Tier 3: ``input_image_buffer.append`` — one picture for the next user turn.
+
+    Carries the raw client value (base64 JPEG/PNG or a ``data:image/...``
+    data URL); the engine normalizes it to a data URL before the model sees it.
+    The official Sophon gateway also accepts ``input_image.append`` and
+    ``session.input_image.append`` spellings; translation maps those here too.
+    """
+
+    wire_type: ClassVar[str] = "input_image_buffer.append"
+    image: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ClearImage(RealtimeCommand):
+    """Tier 3: ``input_image_buffer.clear`` — drop the stored picture now."""
+
+    wire_type: ClassVar[str] = "input_image_buffer.clear"
+
+
 #: The complete command vocabulary a duplex client may send: the eight Tier 1
 #: classes re-exported unchanged, the two Tier 2 classes defined above, and the
 #: nine Tier 3 ones. A duplex consumer imports from here and never reaches
@@ -177,10 +198,12 @@ __all__ = [
     "Commit",
     # Tier 3 --- vLLM-Omni only.
     "AckPlayback",
+    "AppendImage",
     "AppendText",
     "BargeIn",
     "CancelInput",
     "CancelFunctionCall",
+    "ClearImage",
     "CloseSession",
     "GetSessionStats",
     "Heartbeat",

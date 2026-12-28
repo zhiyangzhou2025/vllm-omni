@@ -555,6 +555,19 @@ class DuplexPcmController(ABC):
     async def close(self) -> None:
         """Stop owned work before session resources are retired."""
 
+    def append_image(self, payload: Mapping[str, object]) -> None:
+        """Accept an image append (input_image_buffer.append).
+
+        Optional; the base implementation emits an unsupported error.  Override
+        in controllers for models that declare ``supports_image_input=True``.
+        """
+
+    def clear_image(self) -> None:
+        """Drop any pending image (input_image_buffer.clear).
+
+        Optional; the base implementation is a no-op.
+        """
+
 
 class DuplexModelPlugin(ABC):
     """Everything vLLM-Omni needs to know about one full-duplex model.

@@ -98,6 +98,27 @@ class SophonPcmController(DuplexPcmController):
                     **({"delta": delta} if kind == "thought.delta" else {}),
                 })
 
+        # ---- vision: newest-picture TTL slot (official gateway VIS_TTL) ---- #
+        frame_box: dict[str, tuple[float, str] | None] = {"frame": None}
+
+        def note_image(url: str | None) -> None:
+            import time as _time
+
+            frame_box["frame"] = (_time.monotonic(), url) if url else None
+
+        def current_image() -> str | None:
+            import time as _time
+
+            frame = frame_box["frame"]
+            if frame is None:
+                return None
+            arrived, url = frame
+            if url is None or _time.monotonic() - arrived > 10.0:
+                return None
+            return url
+
+        self._note_image = note_image
+
         self._replies = SophonReplies(
             stage,
             identity=identity,
@@ -114,6 +135,7 @@ class SophonPcmController(DuplexPcmController):
             on_function_call=publish_function_call,
             wait_for_tool_result=wait_for_tool_result,
             on_thought_event=emit_thought_event,
+            current_image=current_image,
         )
         self._turn = SophonTurnDriver(
             stage,
@@ -164,6 +186,31 @@ class SophonPcmController(DuplexPcmController):
             payload, sample_rate_hz=SOPHON_INPUT_RATE, model="Sophon", check_finite=False, allow_raw_bytes=True
         )
         self._turn.feed(np.frombuffer(raw, dtype="<f4"))
+
+    def append_image(self, payload: Mapping[str, object]) -> None:
+        """Store the latest picture in the TTL slot (official gateway VIS_TTL = 10 s).
+
+        Accepts the same formats as the official gateway (gateway.py:700-702):
+          - ``{"image": "<base64>"}`` — raw base64 JPEG/PNG
+          - ``{"image": "data:image/...;base64,..."}`` — data URL
+          - ``{"image_url": "data:image/...;base64,..."}`` — data URL under image_url
+        Video frames carried alongside audio (``video_frames`` list) are handled
+        in ``append_audio``; this method is for the dedicated
+        ``input_image_buffer.append`` / ``input_image.append`` events.
+        """
+        if self._closed or self._runner.closing:
+            return
+        raw = payload.get("image") or payload.get("image_url") or payload.get("frame") or ""
+        if not isinstance(raw, str) or not raw:
+            return
+        url = raw if raw.startswith("data:image/") else ("data:image/jpeg;base64," + raw)
+        self._note_image(url)
+
+    def clear_image(self) -> None:
+        """Drop the stored picture immediately (input_image_buffer.clear)."""
+        if self._closed:
+            return
+        self._note_image(None)
 
     async def clear_input(self, *, cancel_unpublished: bool = False) -> None:
         self._replies.cancel_pending(cancel_unpublished=cancel_unpublished)

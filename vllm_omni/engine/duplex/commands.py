@@ -155,6 +155,18 @@ class ClearInput(DuplexCommand, _duplex_wire.ClearInput):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class AppendImage(DuplexCommand, _duplex_wire.AppendImage):
+    """Duplex engine command for ``input_image_buffer.append``."""
+    type: ClassVar[str] = "input_image_buffer.append"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ClearImage(DuplexCommand, _duplex_wire.ClearImage):
+    """Duplex engine command for ``input_image_buffer.clear``."""
+    type: ClassVar[str] = "input_image_buffer.clear"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class ClearOutputAudio(DuplexCommand, _duplex_wire.ClearOutputAudio):
     type: ClassVar[str] = "output_audio_buffer.clear"
 
@@ -319,11 +331,13 @@ def command_from_realtime(
 __all__ = [
     "AckPlayback",
     "AppendAudio",
+    "AppendImage",
     "AppendText",
     "BargeIn",
     "CancelInput",
     "CancelResponse",
     "CancelFunctionCall",
+    "ClearImage",
     "ClearInput",
     "ClearOutputAudio",
     "CloseSession",
