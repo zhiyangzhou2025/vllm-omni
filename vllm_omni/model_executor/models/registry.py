@@ -11,6 +11,7 @@ from vllm.model_executor.models.registry import (
 _OMNI_MODELS = {
     "DuplexJevForConditionalGeneration": ("duplexjev", "model", "DuplexJevForConditionalGeneration"),
     "DuplexJevHybridForConditionalGeneration": ("duplexjev", "model", "DuplexJevHybridForConditionalGeneration"),
+    "DuplexJevVision35ForConditionalGeneration": ("duplexjev", "vision35", "DuplexJevVision35ForConditionalGeneration"),
     "Alpamayo2EdgePolicy": ("alpamayo2_edge", "alpamayo2_edge", "Alpamayo2EdgePolicyForConditionalGeneration"),
     "Alpamayo2SuperPolicy": ("alpamayo2_super", "alpamayo2_super", "Alpamayo2SuperPolicyForConditionalGeneration"),
     "Lfm3OmniForConditionalGeneration": ("lfm3_omni", "model", "Lfm3OmniForConditionalGeneration"),
