@@ -10,6 +10,11 @@ from vllm_omni.model_executor.models.sophon_tts_flash.pipeline import SOPHON_TTS
 
 _THINKER = DUPLEXJEV_PIPELINE.stages[0]
 _TALKER, _CODEC = SOPHON_TTS_FLASH_PIPELINE.stages
+
+# Resolver path: materialises the vision/ overlay onto thinker/ at startup
+# (no-op for packages without a vision/ subdirectory).
+_CHECKPOINT = "vllm_omni.model_executor.models.sophon_realtime_v2.checkpoint"
+
 SOPHON_REALTIME_V2_PIPELINE = PipelineConfig(
     model_type="sophon_realtime",
     default_deploy_config_name="sophon_realtime_v2.yaml",
@@ -20,6 +25,7 @@ SOPHON_REALTIME_V2_PIPELINE = PipelineConfig(
             model_arch="DuplexJevHybridForConditionalGeneration",
             model_subdir="thinker",
             tokenizer_subdir="thinker",
+            model_path_resolver=f"{_CHECKPOINT}.resolve_sophon_thinker_vision",
         ),
         # No Thinker -> Talker edge; the released reply opens Talker directly.
         replace(_TALKER, stage_id=1, owns_tokenizer=False, model_subdir="talker", tokenizer_subdir="talker"),
@@ -33,3 +39,4 @@ SOPHON_REALTIME_V2_PIPELINE = PipelineConfig(
         ),
     ),
 )
+
