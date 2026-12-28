@@ -22,7 +22,16 @@ SOPHON_REALTIME_V2_PIPELINE = PipelineConfig(
     stages=(
         replace(
             _THINKER,
-            model_arch="DuplexJevHybridForConditionalGeneration",
+            # Stage 0's model class must follow the checkpoint's config.json
+            # ``architectures`` instead of a fixed name: the audio-only thinker
+            # resolves to DuplexJevHybridForConditionalGeneration while the
+            # vision overlay (checkpoint.resolve_sophon_thinker_vision)
+            # materializes a config declaring DuplexJevVision35ForConditionalGeneration.
+            # A hardcoded model_arch would be injected as an hf_overrides
+            # ``architectures`` entry and force the audio-only class onto the
+            # vision config, which then lacks vocab_size/audio_token_index and
+            # crashes stage-init.
+            model_arch=None,
             model_subdir="thinker",
             tokenizer_subdir="thinker",
             model_path_resolver=f"{_CHECKPOINT}.resolve_sophon_thinker_vision",
