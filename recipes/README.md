@@ -57,6 +57,8 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 
 | Recipe | Task | Hardware |
 | -------- | ------ | ---------- |
+| [`adventists-ai/DuplexJev.md`](./adventists-ai/DuplexJev.md) | Audio-to-text understanding and turn classification (standalone DuplexJev, no session assembly or synthesis) | 1× NVIDIA H100 80 GB (4B-Para) / 4× NVIDIA H100 80 GB TP4 (27B thinker, measured) |
+| [`adventists-ai/Sophon-Realtime-v2.md`](./adventists-ai/Sophon-Realtime-v2.md) | Live full-duplex spoken dialogue (DuplexJev thinker + Sophon-TTS-Flash + Code2Wav) over `/v1/realtime?duplex=1` | NVIDIA GPUs (measured on 2× H100 80 GB HBM3) |
 | [`ACVLab/ABot-World.md`](./ACVLab/ABot-World.md) | Offline, typed realtime, and stepwise generation | 1x NVIDIA H200 (measured) / 1x AMD MI300X/MI325X (Iris) |
 | [`AURA/AURA_v2-H200.md`](./AURA/AURA_v2-H200.md) | Full-duplex speech + video assistant (Realtime, tool calls) | 1x or 2x H200 141GB |
 | [`Baidu/ERNIE-Image.md`](./Baidu/ERNIE-Image.md) | Text-to-image online serving (ERNIE-Image 8B) | 1x or 2x RTX 4090 24GB |
