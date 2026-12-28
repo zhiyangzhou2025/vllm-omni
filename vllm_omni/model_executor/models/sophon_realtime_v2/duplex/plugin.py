@@ -200,10 +200,11 @@ class SophonDuplexPlugin(DuplexModelPlugin):
         *,
         call_id: str,
         history_len: int,
-    ) -> dict[str, object]:
-        updated = dict(runtime_config)
-        updated["sophon_last_call_id"] = call_id
-        return updated
+    ) -> None:
+        # The base hook returning None keeps the session runtime unchanged;
+        # replacing it would bump config_generation and cancel the live
+        # TextStream that still carries the filler response.
+        del runtime_config, call_id, history_len
 
     async def prepare_runtime_config(
         self, config: DuplexSessionConfig, *, model_config: ModelConfig | None

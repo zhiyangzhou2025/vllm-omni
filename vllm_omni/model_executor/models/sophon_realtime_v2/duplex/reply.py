@@ -58,6 +58,9 @@ class ReplyOutput(ABC):
     def abort(self, *, failed: bool) -> None:
         """Invalidate delivery synchronously; the session owns downstream cleanup."""
 
+    async def emit_function_call(self, function_call: dict[str, str]) -> None:
+        """Optional: publish a tool call inside this response before finish()."""
+
 
 @dataclass(eq=False)
 class _Reply:
@@ -127,7 +130,8 @@ class SophonReplies:
         tools: Callable[[], list[object] | None] | None = None,
         pending_tool_result: Callable[[], dict[str, object] | None] | None = None,
         clear_tool_result: Callable[[], None] | None = None,
-        on_function_call: Callable[[dict[str, str]], object] | None = None,
+        on_function_call: Callable[[dict[str, str], str | None], object] | None = None,
+        wait_for_tool_result: Callable[[str, float], object] | None = None,
     ) -> None:
         self._language = language
         self._stage = stage
@@ -140,6 +144,7 @@ class SophonReplies:
         self._pending_tool_result = pending_tool_result or (lambda: None)
         self._clear_tool_result = clear_tool_result or (lambda: None)
         self._on_function_call = on_function_call
+        self._wait_for_tool_result_fn = wait_for_tool_result
         self._history: deque[SpokenTurn] = deque(maxlen=HISTORY_TURNS)
         self._current: _Reply | None = None
         self._tasks: set[asyncio.Task[None]] = set()
@@ -276,16 +281,17 @@ class SophonReplies:
                     if self._current is reply and reply.output is not None:
                         await reply.output.finish()
                     return
-                # A tool call: speak the filler line, close that response, then
-                # publish the call on the wire.
+                # A tool call: finish the filler response first, then publish
+                # the call attributed to that closed response_id. Publishing
+                # into the still-open response invalidates its active binding
+                # for this non-resumable session and seals it cancelled.
                 await reply.released.wait()
                 language = self._language() if callable(self._language) else self._language
                 filler = TOOL_FILLER.get(language, TOOL_FILLER["en"])
-                if filler:
-                    await self._speak_filler_and_finish(reply, filler)
-                    reply.output = None
+                filler_response_id = await self._speak_filler_and_finish(reply, filler)
+                reply.output = None
                 if self._on_function_call is not None:
-                    published = self._on_function_call(call)
+                    published = self._on_function_call(call, filler_response_id)
                     if inspect.isawaitable(published):
                         await published
                 # Wait for the client's function_call_output.
@@ -317,7 +323,11 @@ class SophonReplies:
                 self._retire(reply)
 
     async def _wait_for_tool_result(self, call_id: str) -> str:
-        """Poll the session runtime for the accepted function_call_output text."""
+        if self._wait_for_tool_result_fn is not None:
+            coro = self._wait_for_tool_result_fn(call_id, TOOL_WAIT)
+            if inspect.isawaitable(coro):
+                return str(await coro)
+        # Fallback: simple poll.
         deadline = asyncio.get_running_loop().time() + TOOL_WAIT
         while asyncio.get_running_loop().time() < deadline:
             result = self._pending_tool_result()
@@ -327,15 +337,18 @@ class SophonReplies:
             await asyncio.sleep(0.05)
         return "error: the tool did not answer in time"
 
-    async def _speak_filler_and_finish(self, reply: _Reply, filler: str) -> None:
-        """Speak a short filler line and drain output before a tool call response."""
+    async def _speak_filler_and_finish(self, reply: _Reply, filler: str) -> str | None:
+        """Speak a short filler line, drain output, and return the closed response_id."""
         await reply.released.wait()
         if reply.output is None:
             reply.output = self._open_output()
             reply.first_clause_at = asyncio.get_running_loop().time()
-        await reply.output.append(filler)
+        response_id: str | None = getattr(reply.output, "response_id", None)
+        if filler:
+            await reply.output.append(filler)
+            reply.spoken += filler
         await reply.output.finish()
-        reply.spoken += filler
+        return response_id
 
     async def _write(self, reply: _Reply, prefix: str = "") -> SpeakerClause:
         reply.updated.clear()

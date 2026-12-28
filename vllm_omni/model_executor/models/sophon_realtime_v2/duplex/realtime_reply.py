@@ -150,6 +150,16 @@ class SophonRealtimeReply(ReplyOutput):
         if self._talker is not None:
             await self._talker.flush_segment()
 
+    async def emit_function_call(self, function_call: dict[str, str]) -> None:
+        """Publish a tool call inside this response, before finish().
+
+        Mirrors the official gateway's on_call: the call events land inside the
+        filler response rather than in a separate response created by expose_function_call.
+        """
+        if self._closed or not self._is_current():
+            raise asyncio.CancelledError
+        await self._runner.model.expose_function_call(function_call, response_id=self.response_id)
+
     async def finish(self) -> None:
         if self._closed or not self._is_current():
             raise asyncio.CancelledError

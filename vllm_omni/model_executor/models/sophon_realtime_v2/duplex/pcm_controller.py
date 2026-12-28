@@ -59,10 +59,34 @@ class SophonPcmController(DuplexPcmController):
                 updated.pop("sophon_tool_result", None)
                 runner.session.replace_runtime_config(updated)
 
-        async def publish_function_call(call: dict[str, str]) -> None:
-            # ModelChannel owns the tool-call ledger and the function_call.done
-            # event; the SessionOutput projection turns it into the wire events.
-            await runner.model.expose_function_call(call)
+        def pending_tool_result() -> dict[str, object] | None:
+            return runner.session.runtime_config.get("sophon_tool_result") or None  # type: ignore[return-value]
+
+        async def wait_for_tool_result(call_id: str, timeout: float = 30.0) -> str:
+            """Return the result text once it matches call_id.
+
+            Wakes on every runtime-config generation bump (a function_call_output
+            install bumps it), so a matching result is picked up immediately.
+            """
+            import asyncio as _asyncio
+            loop = _asyncio.get_running_loop()
+            deadline = loop.time() + timeout
+            last_generation = runner.session.config_generation
+            while loop.time() < deadline:
+                result = pending_tool_result()
+                if isinstance(result, dict) and str(result.get("call_id", "")) == call_id:
+                    clear_tool_result()
+                    return str(result.get("output", ""))
+                generation = runner.session.config_generation
+                # An unrelated config bump still warrants an immediate recheck;
+                # otherwise idle-poll slowly.
+                interval = 0.02 if generation != last_generation else 0.25
+                last_generation = generation
+                await _asyncio.sleep(interval)
+            return "error: the tool did not answer in time"
+
+        async def publish_function_call(call: dict[str, str], filler_response_id: str | None = None) -> None:
+            await runner.model.expose_function_call(call, response_id=filler_response_id)
 
         self._replies = SophonReplies(
             stage,
@@ -75,9 +99,10 @@ class SophonPcmController(DuplexPcmController):
             on_failure=lambda: runner.out.emit_error("sophon_reply_failed", "Sophon could not produce a reply"),
             language=language,
             tools=lambda: runner.session.runtime_config.get("sophon_tools") or None,
-            pending_tool_result=lambda: runner.session.runtime_config.get("sophon_tool_result") or None,
+            pending_tool_result=pending_tool_result,
             clear_tool_result=clear_tool_result,
             on_function_call=publish_function_call,
+            wait_for_tool_result=wait_for_tool_result,
         )
         self._turn = SophonTurnDriver(
             stage,

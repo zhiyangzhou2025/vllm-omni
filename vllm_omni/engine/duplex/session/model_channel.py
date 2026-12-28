@@ -1569,9 +1569,11 @@ class ModelChannel:
             session.complete_model_turn(model_turn_id)
         await self._release_ephemeral_request(data_plane_request_id, whole_turn=True)
 
-    async def expose_function_call(self, function_call: Mapping[str, object]) -> None:
+    async def expose_function_call(
+        self, function_call: Mapping[str, object], *, response_id: str | None = None
+    ) -> None:
         """Publish one model-native function call (registers it in the ledger)."""
-        await self._expose_function_call(function_call)
+        await self._expose_function_call(function_call, response_id=response_id)
 
     async def _expose_function_call(
         self,
