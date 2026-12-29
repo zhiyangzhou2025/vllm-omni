@@ -83,6 +83,11 @@ class _Reply:
     # Only populated when on_thought_event is wired in; harmless otherwise.
     _thought_emitted: str = ""
     _thought_event_done: bool = False
+    # Tool mode: set by _thinker_tool_round when think_with_tools returns.
+    # None = no call (direct answer); dict = call payload.
+    # tool_call_event is set once per thinker round (reset at round start).
+    tool_call: dict[str, object] | None = None
+    tool_call_event: asyncio.Event = field(default_factory=asyncio.Event)
 
     async def wait_for_thought(self, seconds: float) -> None:
         try:
@@ -282,13 +287,51 @@ class SophonReplies:
                 thinker.cancel()
                 await asyncio.gather(thinker, return_exceptions=True)
 
-    async def _run_tool_mode(self, reply: _Reply) -> None:
-        """Tool mode: nothing is spoken until the Thinker decides.
+    async def _thinker_tool_round(
+        self,
+        reply: _Reply,
+        *,
+        tools: list[object],
+        carry: list[dict[str, object]],
+        base_thought: str,
+    ) -> None:
+        """Run one think_with_tools call and store the result on the reply.
 
-        A tool call speaks the filler line, ends that response, publishes the
-        call, then waits (bounded) for the client's ``function_call_output``
-        and continues from the result in a new response.  Mirrors the official
-        gateway's ``thinker_tools`` loop (``TOOL_ROUNDS`` cap).
+        Sets reply.tool_call to the call dict (or None for a direct answer),
+        then sets reply.tool_call_event so _run_tool_mode can react.
+        """
+        try:
+            call = await self._stage.think_with_tools(
+                reply.user,
+                reply.history,
+                identity=self._identity,
+                tools=tools,
+                on_thought=self._make_thought_emitter(reply),
+                timeout_s=self._timeout_s,
+                carry=carry,
+                base_thought=base_thought,
+            )
+            reply.update(reply.thought, True)
+            reply.tool_call = call  # None = direct answer, dict = call
+        except Exception as exc:
+            logger.warning("Sophon Thinker (tool round) failed: %s", type(exc).__name__)
+            reply.update(reply.thought, True)
+            reply.tool_call = None
+        finally:
+            reply.tool_call_event.set()
+
+    async def _run_tool_mode(self, reply: _Reply) -> None:
+        """Tool mode: Thinker and Speaker run concurrently, matching the official gateway.
+
+        The Speaker starts immediately (no filler — tool mode suppresses self-written
+        fillers to avoid invented results).  After the opening clause the Speaker waits
+        silently for the Thinker's tool decision.  If a call arrives the Speaker is
+        stopped; the call is published from the closed filler response and a new
+        response carries the continuation.  If the Thinker answers directly, the
+        Speaker continues with the complete thought and finishes normally.
+
+        Mirrors gateway.py lines 773-791 (TWAIT / tool decision wait) and 835
+        (``not self.tools`` guard that suppresses the spoken filler in tool mode).
         """
         try:
             carry: list[dict[str, object]] = []
@@ -297,28 +340,45 @@ class SophonReplies:
                 tools = self._tools()
                 if not tools:
                     break
+
                 reply.thought = base_thought
                 reply.thought_done = False
-                call = await self._stage.think_with_tools(
-                    reply.user,
-                    reply.history,
-                    identity=self._identity,
-                    tools=tools,
-                    on_thought=self._make_thought_emitter(reply),
-                    timeout_s=self._timeout_s,
-                    carry=carry,
-                    base_thought=base_thought,
+                reply.tool_call = None
+                reply.tool_call_event.clear()
+
+                # Launch Thinker in background, Speaker concurrently.
+                thinker = asyncio.create_task(
+                    self._thinker_tool_round(reply, tools=tools, carry=carry, base_thought=base_thought),
+                    name="sophon-thinker-tool",
                 )
-                reply.update(reply.thought, True)
+                try:
+                    # Speak with tool_mode=True: suppresses all filler, waits silently
+                    # for thought after the first clause.
+                    await self._speak(reply, tool_mode=True)
+                except asyncio.CancelledError:
+                    thinker.cancel()
+                    await asyncio.gather(thinker, return_exceptions=True)
+                    raise
+
+                # _speak returned: either thought_done (no call) or tool_call_event
+                # (call detected mid-stream, _speak broke early).
+                if not thinker.done():
+                    await asyncio.wait_for(
+                        asyncio.shield(reply.tool_call_event.wait()),
+                        timeout=self._timeout_s,
+                    )
+                thinker.cancel()
+                await asyncio.gather(thinker, return_exceptions=True)
+
+                call = reply.tool_call
+
                 if call is None:
-                    await self._speak(reply)
+                    # Thinker answered directly — Speaker already finished.
                     if self._current is reply and reply.output is not None:
                         await reply.output.finish()
                     return
-                # A tool call: finish the filler response first, then publish
-                # the call attributed to that closed response_id. Publishing
-                # into the still-open response invalidates its active binding
-                # for this non-resumable session and seals it cancelled.
+
+                # A tool call: drain audio, close this response, publish the call.
                 await reply.released.wait()
                 language = self._language() if callable(self._language) else self._language
                 filler = TOOL_FILLER.get(language, TOOL_FILLER["en"])
@@ -328,20 +388,20 @@ class SophonReplies:
                     published = self._on_function_call(call, filler_response_id)
                     if inspect.isawaitable(published):
                         await published
-                # Wait for the client's function_call_output.
+
+                # Wait for function_call_output from the client.
                 output_text = await self._wait_for_tool_result(str(call.get("call_id", "")))
                 record_xml = call_xml(str(call.get("name", "")), str(call.get("arguments", "{}")))
                 carry.append({"role": "assistant", "content": record_xml})
                 carry.append({"role": "tool", "content": output_text})
                 reply.tool_messages = (*reply.tool_messages, ToolMessage(record_xml, output_text))
-                # Each tool round runs a fresh thinker stream: like the official
-                # gateway, allow another thought.done when that stream closes.
+                # Reset thought-event flag for the next round's thinker stream.
                 reply._thought_event_done = False
                 note = tool_result_note(str(call.get("name", "")), str(call.get("arguments", "{}")), output_text)
                 base_thought = (base_thought + "\n" + note).strip()
-            # Rounds exhausted or tools were withdrawn mid-turn: answer with
-            # whatever the thinker has.
-            await self._speak(reply)
+
+            # Rounds exhausted or tools withdrawn: answer with whatever the thinker has.
+            await self._speak(reply, tool_mode=True)
             if self._current is reply and reply.output is not None:
                 await reply.output.finish()
         except asyncio.CancelledError:
@@ -417,11 +477,23 @@ class SophonReplies:
             raise asyncio.CancelledError
         reply.spoken += text
 
-    async def _speak(self, reply: _Reply) -> None:
+    async def _speak(self, reply: _Reply, *, tool_mode: bool = False) -> None:
         empty = fills = endings = 0
         held = False
+        tw1 = False   # tool decision wait fired once per turn
         prefix = ""
         for _ in range(80):
+            # Tool mode: after the first published clause, wait silently for the
+            # Thinker's tool decision while that opening clause plays out.
+            # Mirrors gateway.py:773-791 (the TWAIT / tool decision wait).
+            if tool_mode and tw1 and not reply.thought_done:
+                await reply.flush_segment()
+                await reply.wait_for_thought(HOLD_SECONDS)
+                # If a tool call arrived, stop speaking immediately — the
+                # caller (_run_tool_mode) handles the filler and publish.
+                if reply.tool_call_event.is_set():
+                    return
+
             clause = await self._write(reply, prefix)
             prefix = ""
             if not clause.text.strip():
@@ -446,14 +518,19 @@ class SophonReplies:
 
             # Discard unsupported conclusions. A replacement is always written
             # from the last published prefix, never from the rejected draft.
+            # Tool mode: suppress all self-written fillers (the model must not
+            # invent results while a tool call may be on its way). Instead hold
+            # quietly for the thought, matching gateway.py:835 ``not self.tools``.
             if not held and not reply.thought_done and guarded(clause.text):
                 await reply.wait_while_playing()
                 if reply.thought_done:
                     continue
-                if fills == len(reply.fillers):
+                if tool_mode or fills == len(reply.fillers):
                     held = True
                     await reply.flush_segment()
                     await reply.wait_for_thought(HOLD_SECONDS)
+                    if tool_mode and reply.tool_call_event.is_set():
+                        return
                     continue
                 clause = await self._write(reply, reply.fillers[fills])
                 fills += 1
@@ -461,10 +538,22 @@ class SophonReplies:
                     continue
 
             await self._publish(reply, clause.text)
+            # Mark that the opening clause has been spoken; the tool decision
+            # wait will fire on the next loop iteration.
+            if tool_mode and not tw1:
+                tw1 = True
             if clause.eos and not reply.thought_done and endings < 2 and len(reply.spoken) < 2500:
                 await reply.wait_while_playing()
                 if reply.thought_done:
                     endings = 2
+                elif tool_mode:
+                    # Tool mode: no self-written EOS filler (gateway.py:881).
+                    # Wait quietly; a tool call event terminates the turn.
+                    endings = 2
+                    await reply.flush_segment()
+                    await reply.wait_for_thought(END_SECONDS)
+                    if reply.tool_call_event.is_set():
+                        return
                 elif endings == 0:
                     endings = 1
                     prefix = reply.fillers[0]
