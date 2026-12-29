@@ -192,6 +192,7 @@ class SophonStage0:
         timeout_s: float,
         carry: list[dict[str, object]] | None = None,
         base_thought: str = "",
+        on_thought_closed: Callable[[], None] | None = None,
     ) -> dict[str, object] | None:
         """Thinker in tool mode: parse <tool_call> blocks; return first call or None.
 
@@ -201,6 +202,11 @@ class SophonStage0:
         thought text. The return value is a dict ``{"call_id", "name",
         "arguments"}`` when a tool call was detected, or ``None`` when the model
         answered directly (caller reads thought text via ``on_thought``).
+
+        ``on_thought_closed`` is called exactly once, on the event-loop thread,
+        immediately when ``</think>`` closes.  The caller can use this to start a
+        concurrent Speaker filler request while the Thinker stream continues
+        generating the ``<tool_call>`` block.  The callback must not block.
         """
         carry = list(carry or [])
 
@@ -212,11 +218,12 @@ class SophonStage0:
         thought = ""
         closed = False
         closed_emitted = False
+        thought_closed_fired = False
 
         def collect(output: RequestOutput) -> bool:
             # Tool mode must read past ``</think>``: the tool call is written in
             # the content that follows it, so the stream is never stopped early.
-            nonlocal raw, thought, closed, closed_emitted
+            nonlocal raw, thought, closed, closed_emitted, thought_closed_fired
             raw += _completion(output).text
             prefix, marker, _ = raw.partition(_THOUGHT_END)
             closed = bool(marker)
@@ -225,6 +232,12 @@ class SophonStage0:
                 thought = latest
                 closed_emitted = closed_emitted or closed
                 emit(thought, closed)
+                # Notify the caller as soon as </think> closes so it can start
+                # a concurrent Speaker filler without waiting for the full
+                # <tool_call> block.  Fire exactly once.
+                if closed and not thought_closed_fired and on_thought_closed is not None:
+                    thought_closed_fired = True
+                    on_thought_closed()
             return False
 
         await self._stages.start(
