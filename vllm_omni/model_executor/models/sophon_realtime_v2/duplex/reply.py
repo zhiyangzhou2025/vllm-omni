@@ -308,6 +308,7 @@ class SophonReplies:
                 reply.thought_done = False
                 reply.tool_call = None
                 reply.tool_call_event.clear()
+                reply.spoken = ""  # reset per round so Speaker starts fresh
 
                 call_result: list[dict[str, object] | None] = [None]
                 thinker_done = asyncio.Event()
