@@ -10,7 +10,7 @@ from vllm_omni.model_executor.models.sophon_realtime_v2.duplex.prompts import (
     ToolMessage,
     UserTurn,
 )
-from vllm_omni.model_executor.models.sophon_realtime_v2.duplex.tool_calls import GUIDE
+from vllm_omni.model_executor.models.sophon_realtime_v2.duplex.tool_calls import GUIDE, TGUIDE
 from vllm_omni.model_executor.models.sophon_realtime_v2.duplex.turn import turn_question
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -124,7 +124,12 @@ def test_thinker_appends_tool_guide_when_tools_are_declared(builder):
     prompts, tokenizer = builder
     tools = [{"type": "function", "name": "get_weather"}]
     prompts.thinker(UserTurn(text="Weather?"), (), identity="Identity", tools=tools)
-    assert tokenizer.messages[0] == {"role": "system", "content": "Identity" + GUIDE}
+    # thinker() appends GUIDE (tool-use rules) + TGUIDE["zh"] (operational hint)
+    # when tools are declared; default language is "zh".
+    assert tokenizer.messages[0] == {
+        "role": "system",
+        "content": "Identity" + GUIDE + TGUIDE["zh"],
+    }
 
 
 def test_thinker_leaves_identity_alone_without_tools(builder):

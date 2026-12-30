@@ -17,7 +17,16 @@ from vllm.logger import init_logger
 from .tool_calls import TOOL_FILLER, TOOL_ROUNDS, TOOL_WAIT, call_xml, tool_result_note
 
 from .audio_input import SOPHON_INPUT_RATE, TurnInputEvent
-from .clause_policy import END_SECONDS, FILLERS, HOLD_SECONDS, QUIET_SECONDS, estimated_seconds, guarded
+from .clause_policy import (
+    END_SECONDS,
+    FILLERS,
+    HOLD_SECONDS,
+    QUIET_SECONDS,
+    TWAIT_RESUME_SECONDS,
+    TWAIT_SECONDS,
+    estimated_seconds,
+    guarded,
+)
 from .prompts import HISTORY_TURNS, SpokenTurn, ToolMessage, UserTurn
 from .stage0 import SophonStage0, SpeakerClause
 from .turn import TurnAction
@@ -249,10 +258,12 @@ class SophonReplies:
         self._history.clear()
 
     async def _think(self, reply: _Reply) -> None:
+        language = self._language() if callable(self._language) else self._language
         try:
             await self._stage.think(
                 reply.user, reply.history, identity=self._identity,
-                on_thought=self._make_thought_emitter(reply), timeout_s=self._timeout_s
+                on_thought=self._make_thought_emitter(reply), timeout_s=self._timeout_s,
+                language=language,
             )
         except Exception as exc:
             # Like the gateway, let the Speaker use the last available thought.
@@ -314,6 +325,7 @@ class SophonReplies:
                 thinker_done = asyncio.Event()
 
                 async def thinker_round() -> None:
+                    lang = self._language() if callable(self._language) else self._language
                     try:
                         call_result[0] = await self._stage.think_with_tools(
                             reply.user,
@@ -324,6 +336,7 @@ class SophonReplies:
                             timeout_s=self._timeout_s,
                             carry=carry,
                             base_thought=base_thought,
+                            language=lang,
                         )
                         reply.update(reply.thought, True)
                     except Exception as exc:
@@ -459,7 +472,15 @@ class SophonReplies:
         empty = fills = endings = 0
         held = False
         prefix = ""
+        # In tool sessions guard clauses that imply an unsupported conclusion or
+        # contain tool-call markup (gateway.py TOOLNEG + tool_mark patterns).
+        has_tools = tool_mode or bool(self._tools())
         for _ in range(80):
+            # Early exit: Thinker already decided on a tool call while we were
+            # writing the previous clause (gateway.py inner loop st["calls"] check).
+            if tool_mode and reply.tool_call_event.is_set():
+                return
+
             clause = await self._write(reply, prefix)
             prefix = ""
             if not clause.text.strip():
@@ -486,7 +507,8 @@ class SophonReplies:
             # from the last published prefix, never from the rejected draft.
             # In tool_mode, never speak a self-written filler (gateway.py:835
             # ``not self.tools``): hold silently and wait for Thinker's decision.
-            if not held and not reply.thought_done and guarded(clause.text):
+            # has_tools also gates TOOLNEG and tool-markup guards.
+            if not held and not reply.thought_done and guarded(clause.text, tools=has_tools):
                 await reply.wait_while_playing()
                 if reply.thought_done:
                     continue
@@ -499,23 +521,38 @@ class SophonReplies:
                     continue
                 clause = await self._write(reply, reply.fillers[fills])
                 fills += 1
-                if guarded(clause.text):
+                if guarded(clause.text, tools=has_tools):
                     continue
 
             await self._publish(reply, clause.text)
 
             # TWAIT path (gateway.py:871-889): after the first clause that ends
-            # on a phrase boundary, wait silently for the Thinker's tool decision.
-            # Only fires once per turn (tool_mode is set to False afterwards).
-            # No self-written filler; if a call arrives, return so the caller
-            # can close the response and publish the tool call.
+            # on a phrase boundary (or when a call already arrived), wait
+            # silently while the opening plays out, then resume speaking.
+            # Only fires once per turn (tool_mode cleared afterwards).
             if (tool_mode
                     and reply.output is not None
                     and not reply.thought_done
-                    and reply.spoken.rstrip()[-1:] in "，。！？；：…,.!?;:"):
-                await reply.flush_segment()
-                await reply.wait_for_thought(HOLD_SECONDS)
+                    and (reply.tool_call_event.is_set()
+                         or reply.spoken.rstrip()[-1:] in "，。！？；：…,.!?;:")):
                 tool_mode = False  # TWAIT fires only once per turn
+                await reply.flush_segment()
+                # Playback-aware wait: resume when audio buffer drains to
+                # TWAIT_RESUME_SECONDS (gateway.py LEAD-TQUIET = 0.9s), or
+                # when Thinker decides, whichever comes first.
+                loop = asyncio.get_running_loop()
+                est_end = reply.first_clause_at + estimated_seconds(reply.spoken)
+                deadline = loop.time() + TWAIT_SECONDS
+                while (not reply.thought_done
+                       and not reply.tool_call_event.is_set()
+                       and loop.time() < deadline):
+                    remaining = max(
+                        reply.output.remaining_seconds,
+                        est_end - loop.time(),
+                    )
+                    if remaining <= TWAIT_RESUME_SECONDS:
+                        break
+                    await reply.wait_for_thought(min(0.05, max(0.01, remaining - TWAIT_RESUME_SECONDS)))
                 if reply.tool_call_event.is_set():
                     return
 

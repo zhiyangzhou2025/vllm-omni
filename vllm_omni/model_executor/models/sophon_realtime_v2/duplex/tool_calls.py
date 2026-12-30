@@ -27,6 +27,18 @@ import re
 # Maximum number of tool-call rounds per user turn (matches official default).
 TOOL_ROUNDS: int = 6
 
+# Per-language thinker addendum for tool mode (gateway.py:363-367 verbatim).
+# Tells the model the spoken lead-in is handled by the voice module so it should
+# decide quickly and call the tool with the user's own words.
+TGUIDE: dict[str, str] = {
+    "zh": (
+        '\n\n【本次运行方式】开场的那句过渡语（“好嘞”“我查一下”之类）由语音模块替你说，你不用写、也不用考虑要不要先说。你只需判断：用户要的事需要后端或设备（查实时信息、控制设备、调用功能）就立刻调用工具，参数用用户原话；闲聊、常识直接回答。不要反复斟酌规则。'
+    ),
+    "en": (
+        '\n\n[How this runs] The short spoken lead-in ("Sure", "Let me check") is said for you by the voice module; do not write it or weigh whether to say it first. Only decide: if the request needs the backend or a device (live information, device control, a function), call the tool right away with the user\'s own words; answer chit-chat and general knowledge yourself. Do not deliberate over the rules.'
+    ),
+}
+
 # Seconds to wait for a function_call_output before continuing with an error text.
 TOOL_WAIT: float = 30.0
 

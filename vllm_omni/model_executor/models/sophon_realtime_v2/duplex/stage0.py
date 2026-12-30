@@ -136,6 +136,7 @@ class SophonStage0:
         identity: str,
         on_thought: Callable[[str, bool], None],
         timeout_s: float,
+        language: str = "zh",
     ) -> None:
         """Publish private thought snapshots, never post-reasoning answer text."""
         raw = ""
@@ -155,7 +156,7 @@ class SophonStage0:
 
         await self._stages.start(
             stage_id=0,
-            prompt=self._prompts.thinker(user, history, identity=identity),
+            prompt=self._prompts.thinker(user, history, identity=identity, language=language),
             sampling_params=SamplingParams(temperature=0, max_tokens=1600, output_kind=RequestOutputKind.DELTA),
             timeout_s=timeout_s,
             on_output=collect,
@@ -172,7 +173,7 @@ class SophonStage0:
         prefix = thought + _BUDGET_SUFFIX
         await self._stages.start(
             stage_id=0,
-            prompt=self._prompts.thinker(user, history, identity=identity, reasoning_prefix=prefix),
+            prompt=self._prompts.thinker(user, history, identity=identity, reasoning_prefix=prefix, language=language),
             sampling_params=SamplingParams(
                 temperature=0, max_tokens=24, stop=["\n", _THOUGHT_END], output_kind=RequestOutputKind.FINAL_ONLY
             ),
@@ -193,6 +194,7 @@ class SophonStage0:
         carry: list[dict[str, object]] | None = None,
         base_thought: str = "",
         on_thought_closed: Callable[[], None] | None = None,
+        language: str = "zh",
     ) -> dict[str, object] | None:
         """Thinker in tool mode: parse <tool_call> blocks; return first call or None.
 
@@ -276,7 +278,8 @@ class SophonStage0:
         await self._stages.start(
             stage_id=0,
             prompt=self._prompts.thinker(
-                user, history, identity=identity, tools=tools, carry=carry, reasoning_prefix=prefix
+                user, history, identity=identity, tools=tools, carry=carry,
+                reasoning_prefix=prefix, language=language,
             ),
             sampling_params=SamplingParams(
                 temperature=0, max_tokens=24, stop=["\n", _THOUGHT_END],

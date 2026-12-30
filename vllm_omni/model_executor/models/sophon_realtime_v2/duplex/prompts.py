@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from .tool_calls import GUIDE
+from .tool_calls import GUIDE, TGUIDE
 from .turn import TurnQuestion
 
 if TYPE_CHECKING:
@@ -73,10 +73,15 @@ class SophonPromptBuilder:
         reasoning_prefix: str | None = None,
         tools: list[object] | None = None,
         carry: list[dict[str, object]] | None = None,
+        language: str = "zh",
     ) -> TextPrompt:
-        # Mirror the official gateway (gateway.py:200–207): append the tool-use
-        # guide to the system prompt when tools are declared.
-        effective_identity = (identity + GUIDE) if (tools and identity) else identity
+        # Mirror the official gateway (gateway.py:200–207, 445): when tools are
+        # declared, append the tool-use guide (GUIDE) and the per-language
+        # operational hint (TGUIDE) telling the thinker not to write a lead-in.
+        if tools and identity:
+            effective_identity = identity + GUIDE + TGUIDE.get(language, TGUIDE["en"])
+        else:
+            effective_identity = identity
         messages, audio, images = self._conversation(user, history, effective_identity)
         if carry:
             messages.extend(carry)
@@ -94,7 +99,11 @@ class SophonPromptBuilder:
         thought_finished: bool,
         spoken: str,
     ) -> TextPrompt:
-        messages, audio, images = self._conversation(user, history, instructions)
+        # Mirror gateway.py:392 hist_msgs(hist, tools=False): the speaker must
+        # not see raw <tool_call> markup from history turns or it may copy it
+        # into speech.
+        messages, audio, images = self._conversation(user, history, instructions,
+                                                     include_tool_history=False)
         reasoning = "[think-level: 1]"
         if thought:
             reasoning += "\n" + thought + ("" if thought_finished else " …")
@@ -103,7 +112,11 @@ class SophonPromptBuilder:
 
     @staticmethod
     def _conversation(
-        user: UserTurn, history: Sequence[SpokenTurn], system_prompt: str
+        user: UserTurn,
+        history: Sequence[SpokenTurn],
+        system_prompt: str,
+        *,
+        include_tool_history: bool = True,
     ) -> tuple[list[dict[str, object]], list[np.ndarray], list[str]]:
         messages: list[dict[str, object]] = [{"role": "system", "content": system_prompt}] if system_prompt else []
         audio: list[np.ndarray] = []
@@ -147,9 +160,13 @@ class SophonPromptBuilder:
             append_user(turn.user, with_image=False)
             # Mirror the official gateway's hist_msgs order: the raw tool-call
             # messages precede the assistant's final spoken text.
-            for tm in turn.tool_messages:
-                messages.append({"role": "assistant", "content": tm.call_xml})
-                messages.append({"role": "tool", "content": tm.result})
+            # include_tool_history=False mirrors hist_msgs(hist, tools=False):
+            # the Speaker must not see <tool_call> markup or it may copy it into
+            # speech (gateway.py:390-392 comment).
+            if include_tool_history:
+                for tm in turn.tool_messages:
+                    messages.append({"role": "assistant", "content": tm.call_xml})
+                    messages.append({"role": "tool", "content": tm.result})
             messages.append({"role": "assistant", "content": turn.assistant})
         append_user(user, with_image=True)
         return messages, audio, images
