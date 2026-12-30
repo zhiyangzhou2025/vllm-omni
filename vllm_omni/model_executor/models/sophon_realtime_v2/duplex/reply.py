@@ -488,14 +488,20 @@ class SophonReplies:
             prefix = ""
             if not clause.text.strip():
                 if reply.output is None:
-                    await reply.released.wait()
-                    if empty >= 3:
+                    # Gateway run_reply: the Speaker drafts its opening clause
+                    # DURING speculation, re-writing as the Thinker's thought
+                    # grows. Never park on release here — that would push the
+                    # first real clause write (a full forward pass) to after
+                    # release and delay first audio by seconds. _publish still
+                    # gates audio on release.
+                    if reply.released.is_set() and empty >= 3:
                         raise RuntimeError("Sophon Speaker produced no reply")
                     empty += 1
                     if not reply.thought_done:
                         try:
                             async with asyncio.timeout(1.5):
                                 await reply.updated.wait()
+                            empty = 0  # thought grew: keep drafting, don't fail
                         except TimeoutError:
                             pass
                     continue
