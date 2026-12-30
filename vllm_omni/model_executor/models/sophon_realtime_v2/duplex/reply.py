@@ -309,12 +309,23 @@ class SophonReplies:
                 language = self._language() if callable(self._language) else self._language
                 filler_text = TOOL_FILLER.get(language, TOOL_FILLER["en"])
 
-                # Event set by on_thought_closed the moment </think> closes.
-                thought_closed = asyncio.Event()
+                # Filler task holder: set inside on_thought_closed, which fires
+                # on the event-loop thread the moment </think> closes — before
+                # the thinker task itself finishes.  Using create_task there
+                # ensures the filler request hits stage-0 while the Thinker
+                # is still generating the <tool_call> block, so vLLM batches
+                # both requests together.
+                filler_task: list[asyncio.Task[str | None]] = []
 
-                # Thinker task: runs think_with_tools, fires thought_closed early.
+                def _start_filler_now() -> None:
+                    if not filler_task:  # fire exactly once
+                        filler_task.append(asyncio.create_task(
+                            self._speak_filler_and_finish(reply, filler_text),
+                            name="sophon-speaker-filler",
+                        ))
+
+                # Thinker task: runs think_with_tools, fires _start_filler_now early.
                 call_result: list[dict[str, object] | None] = [None]
-                thinker_exc: list[BaseException | None] = [None]
                 thinker_done = asyncio.Event()
 
                 async def thinker_round() -> None:
@@ -328,40 +339,22 @@ class SophonReplies:
                             timeout_s=self._timeout_s,
                             carry=carry,
                             base_thought=base_thought,
-                            on_thought_closed=thought_closed.set,
+                            on_thought_closed=_start_filler_now,
                         )
                         reply.update(reply.thought, True)
                     except Exception as exc:
                         logger.warning("Sophon Thinker (tool round) failed: %s", type(exc).__name__)
                         reply.update(reply.thought, True)
-                        thinker_exc[0] = exc
                     finally:
-                        # Always fire in case </think> never appeared (budget hit).
-                        thought_closed.set()
+                        # Ensure filler is always started (budget-exhausted path
+                        # may never fire </think>).
+                        _start_filler_now()
                         thinker_done.set()
 
                 thinker = asyncio.create_task(thinker_round(), name="sophon-thinker-tool")
-
-                # Wait for </think> to close (or the whole thinker to finish).
                 await reply.released.wait()
-                await asyncio.wait(
-                    [thinker, asyncio.create_task(thought_closed.wait())],
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
 
-                # </think> is now closed (or thinker finished without one).
-                # Start the filler concurrently — this is the second stage-0
-                # request that batches with the Thinker's remaining <tool_call>
-                # generation, mirroring the official gateway TWAIT path.
-                filler_task: asyncio.Task[str | None] | None = None
-                if not thinker.done():
-                    # Thinker still generating <tool_call>: start filler now.
-                    filler_task = asyncio.create_task(
-                        self._speak_filler_and_finish(reply, filler_text),
-                        name="sophon-speaker-filler",
-                    )
-
-                # Wait for Thinker to finish and get the tool call result.
+                # Wait for the Thinker to finish and get the tool call result.
                 try:
                     await asyncio.wait_for(asyncio.shield(thinker_done.wait()), timeout=self._timeout_s)
                 except TimeoutError:
@@ -371,11 +364,22 @@ class SophonReplies:
                 call = call_result[0]
 
                 if call is None:
-                    # No tool call: cancel the filler if it was started, then
-                    # speak normally with the complete thought.
-                    if filler_task is not None and not filler_task.done():
-                        filler_task.cancel()
-                        await asyncio.gather(filler_task, return_exceptions=True)
+                    # No tool call: Thinker answered directly.  If the filler
+                    # task already emitted audio (the common case when </think>
+                    # and output.finished land in the same tick), finish it
+                    # cleanly so the client's filler response closes properly,
+                    # then let _speak write the real answer into a new response.
+                    if filler_task:
+                        t = filler_task[0]
+                        if not t.done():
+                            # Still generating — cancel before any audio escapes.
+                            t.cancel()
+                            await asyncio.gather(t, return_exceptions=True)
+                            if reply.output is not None:
+                                reply.output.abort(failed=False)
+                        elif reply.output is not None:
+                            # Already finished its audio; close the response.
+                            await reply.output.finish()
                         reply.output = None
                     await self._speak(reply)
                     if self._current is reply and reply.output is not None:
@@ -383,12 +387,12 @@ class SophonReplies:
                     return
 
                 # Tool call found: drain and finish the filler response.
-                if filler_task is None:
-                    # Thinker finished before we started the filler (edge case:
-                    # very short thought / budget-exhausted path).
+                if not filler_task:
+                    # _start_filler_now never fired (budget-exhausted path with
+                    # no </think>): start filler now synchronously.
                     filler_response_id = await self._speak_filler_and_finish(reply, filler_text)
                 else:
-                    filler_response_id = await filler_task
+                    filler_response_id = await filler_task[0]
                 reply.output = None
 
                 if self._on_function_call is not None:
