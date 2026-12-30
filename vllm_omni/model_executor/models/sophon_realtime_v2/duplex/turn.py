@@ -68,7 +68,7 @@ def turn_question(language: Literal["zh", "en"] = "zh", last_said: str = "") -> 
 # thrs [0.8,0.7,0.55,0.4,0.3,0.2], fallback 1.4s.
 _CHECKS = ((10, 0.8), (18, 0.7), (25, 0.55), (40, 0.4), (65, 0.3), (70, 0.2))
 _FALLBACK_FRAMES = 70   # 1.4s — matches official gateway default fallback
-SOPHON_ONSET_FRAMES = 5  # 5-frame onset matches official onset_fr default
+SOPHON_ONSET_FRAMES = 3  # keep original 3-frame onset (60ms); official 5-frame is 100ms
 
 
 class TurnAction(Enum):

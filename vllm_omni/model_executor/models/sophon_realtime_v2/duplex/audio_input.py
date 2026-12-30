@@ -59,7 +59,7 @@ class SophonAudioInput:
             frame = samples[start : start + _FRAME_SAMPLES].copy()
             self._end_sample += _FRAME_SAMPLES
             rms = float(np.sqrt(np.mean(frame * frame) + 1e-12))
-            voiced = rms > max(0.012, 3.5 * self._noise)
+            voiced = rms > max(0.01, 4.0 * self._noise)
             if self._discarding:
                 # Do not treat a continuation of an over-limit utterance as a new turn.
                 if voiced:
