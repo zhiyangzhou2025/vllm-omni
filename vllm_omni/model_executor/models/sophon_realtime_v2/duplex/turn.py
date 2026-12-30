@@ -63,9 +63,12 @@ def turn_question(language: Literal["zh", "en"] = "zh", last_said: str = "") -> 
 
 # Frame counts for the package gateway's default 20 ms cadence. The nominal
 # 50 ms spec and 350 ms check land on the 60 ms and 360 ms frame boundaries.
-_CHECKS = ((10, 0.7), (18, 0.6), (25, 0.5), (40, 0.35), (65, 0.25), (100, 0.15))
-_FALLBACK_FRAMES = 100
-SOPHON_ONSET_FRAMES = 3
+# Thresholds and fallback aligned with the official gateway TurnConfig defaults
+# (core/turn.py:58-60): checks [0.2,0.35,0.5,0.8,1.3,2.0]s,
+# thrs [0.8,0.7,0.55,0.4,0.3,0.2], fallback 1.4s.
+_CHECKS = ((10, 0.8), (18, 0.7), (25, 0.55), (40, 0.4), (65, 0.3), (70, 0.2))
+_FALLBACK_FRAMES = 70   # 1.4s — matches official gateway default fallback
+SOPHON_ONSET_FRAMES = 5  # 5-frame onset matches official onset_fr default
 
 
 class TurnAction(Enum):
