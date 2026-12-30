@@ -216,14 +216,6 @@ class SophonReplies:
             reply = self._current or self._start(event.audio)
             reply.release_audio = event.audio
             reply.released.set()
-            # Open output immediately only when Speaker has already drafted a
-            # clause during speculation (spoken is non-empty). That way
-            # response.created goes out at release with audio right behind it.
-            # When nothing is drafted yet, _publish opens output as soon as the
-            # first clause lands — still fast but avoids a silent open output.
-            if reply.output is None and reply.spoken:
-                reply.output = self._open_output()
-                reply.first_clause_at = asyncio.get_running_loop().time()
             logger.info(
                 "Sophon release via %s: thought_done=%s spoken=%r",
                 event.action.name, reply.thought_done, reply.spoken[:40],
