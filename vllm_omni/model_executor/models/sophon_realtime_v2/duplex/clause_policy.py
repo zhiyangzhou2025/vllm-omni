@@ -34,6 +34,9 @@ _TOOLNEG = regex.compile(
     r"|(关|开|调|设置|办|弄|搞)好了|搞定了"
     r"|\b(done|turned (on|off)|switched (on|off)|all set)\b"
     r"|没有实时|无法(获取|查|联网|访问)|查不到|没法查|不能查|没有联网|不知道(现在|今天|明天)"
+    # Catch wider "没法...查/看" and "无法...查/看" patterns with optional words between
+    r"|没法\S{0,6}(查|看|获取|访问|联网)"
+    r"|无法\S{0,6}(查|看|获取|访问|联网)"
     r"|(don.t|do not|cannot|can.t) (have|access|check|get|look)"
     r"|no (real.time|live) (data|information|access)|real-time (data|information|access)",
     regex.I,
