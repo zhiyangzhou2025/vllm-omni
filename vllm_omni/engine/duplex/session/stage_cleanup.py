@@ -27,8 +27,11 @@ async def retire_stage_request(ctx: DuplexSessionContext, request_id: str, *, ab
                 cancelled = True
         cleanup.result()
     except Exception as exc:
-        logger.warning("Duplex stage cleanup failed: %s", type(exc).__name__)
-        raise
+        # Do NOT re-raise: a stuck cleanup (e.g. a timed-out turn check that the
+        # engine cannot abort quickly) must not block subsequent Speaker requests
+        # from entering the stage. The session-close path will retry cleanup.
+        logger.warning("[StagePool-%s] release_request_resources on replica 0 failed: %s",
+                       request_id[:8], type(exc).__name__)
     else:
         ctx.session.release_resources_for_request_ids([request_id])
         ctx.manager.unregister_request(request_id)

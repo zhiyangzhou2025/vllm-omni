@@ -456,6 +456,9 @@ class SophonReplies:
         return SpeakerClause(prefix + clause.text, False) if prefix else clause
 
     async def _publish(self, reply: _Reply, text: str) -> None:
+        # Wait for release before opening the output stream, but do NOT block
+        # text generation (speak_clause / _write) before this point — that runs
+        # freely during speculation so the text is ready the moment we release.
         await reply.released.wait()
         if reply.output is None:
             # Long questions get a further chance to resume without a public response.
