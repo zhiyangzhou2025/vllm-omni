@@ -28,7 +28,7 @@ stages:
     dtype: bfloat16
     gpu_memory_utilization: 0.85
     enforce_eager: true
-    enable_prefix_caching: false
+    enable_prefix_caching: true
     max_model_len: 8192
     max_num_batched_tokens: 16384
     max_num_seqs: 6
