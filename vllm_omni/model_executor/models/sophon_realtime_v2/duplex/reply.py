@@ -216,6 +216,10 @@ class SophonReplies:
             reply = self._current or self._start(event.audio)
             reply.release_audio = event.audio
             reply.released.set()
+            logger.info(
+                "Sophon release via %s: thought_done=%s spoken=%r",
+                event.action.name, reply.thought_done, reply.spoken[:40],
+            )
         return None
 
     def _start(self, audio: np.ndarray) -> _Reply:

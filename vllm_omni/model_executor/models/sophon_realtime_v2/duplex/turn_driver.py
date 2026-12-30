@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Literal
 
@@ -69,13 +70,15 @@ class SophonTurnDriver:
 
     async def _run_check(self, check: TurnCheck, pcm: np.ndarray) -> None:
         finished = None
+        t_check = time.monotonic()
         try:
             question = turn_question(self._language, self._last_said())
             finished, _ = await self._stage.classify(question, pcm, timeout_s=self._check_timeout_s)
+            logger.info("Sophon turn check ok: dt=%.3fs p=%s", time.monotonic() - t_check, finished)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.warning("Sophon turn check failed: %s", type(exc).__name__)
+            logger.warning("Sophon turn check failed after %.3fs: %s", time.monotonic() - t_check, type(exc).__name__)
         finally:
             if self._task is asyncio.current_task():
                 self._task = None
