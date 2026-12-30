@@ -216,6 +216,11 @@ class SophonReplies:
             reply = self._current or self._start(event.audio)
             reply.release_audio = event.audio
             reply.released.set()
+            # Gateway start(): response.created goes out at release, before any
+            # clause text exists; audio follows when the drafted clause lands.
+            if reply.output is None:
+                reply.output = self._open_output()
+                reply.first_clause_at = asyncio.get_running_loop().time()
             logger.info(
                 "Sophon release via %s: thought_done=%s spoken=%r",
                 event.action.name, reply.thought_done, reply.spoken[:40],
@@ -503,7 +508,7 @@ class SophonReplies:
                     empty += 1
                     if not reply.thought_done:
                         try:
-                            async with asyncio.timeout(1.5):
+                            async with asyncio.timeout(0.25):
                                 await reply.updated.wait()
                             empty = 0  # thought grew: keep drafting, don't fail
                         except TimeoutError:
