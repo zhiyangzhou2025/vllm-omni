@@ -504,16 +504,20 @@ class SophonReplies:
 
             await self._publish(reply, clause.text)
 
-            # After the first published clause in tool_mode, wait silently for
-            # the Thinker's tool decision (gateway.py TWAIT path, lines 773-791).
-            # No self-written filler; if a tool call arrives, return immediately.
-            if tool_mode and reply.output is not None and not reply.thought_done:
+            # TWAIT path (gateway.py:871-889): after the first clause that ends
+            # on a phrase boundary, wait silently for the Thinker's tool decision.
+            # Only fires once per turn (tool_mode is set to False afterwards).
+            # No self-written filler; if a call arrives, return so the caller
+            # can close the response and publish the tool call.
+            if (tool_mode
+                    and reply.output is not None
+                    and not reply.thought_done
+                    and reply.spoken.rstrip()[-1:] in "，。！？；：…,.!?;:"):
                 await reply.flush_segment()
                 await reply.wait_for_thought(HOLD_SECONDS)
+                tool_mode = False  # TWAIT fires only once per turn
                 if reply.tool_call_event.is_set():
                     return
-                # No call and thought not done yet — continue speaking.
-                tool_mode = False  # TWAIT fires only once per turn
 
             if clause.eos and not reply.thought_done and endings < 2 and len(reply.spoken) < 2500:
                 await reply.wait_while_playing()
