@@ -24,7 +24,7 @@ connectors:
 stages:
   - stage_id: 0
     async_chunk: false
-    devices: "1"
+    devices: "0"
     dtype: bfloat16
     gpu_memory_utilization: 0.85
     enforce_eager: true
@@ -44,7 +44,7 @@ stages:
         audio: 6
 
   - stage_id: 1
-    devices: "0"
+    devices: "1"
     dtype: bfloat16
     gpu_memory_utilization: 0.18
     enforce_eager: true
@@ -69,7 +69,7 @@ stages:
       top_p: 1.0
 
   - stage_id: 2
-    devices: "0"
+    devices: "1"
     dtype: bfloat16
     gpu_memory_utilization: 0.30
     enforce_eager: true
